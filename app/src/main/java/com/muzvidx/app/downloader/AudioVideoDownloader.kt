@@ -77,30 +77,65 @@ object AudioVideoDownloader {
 
         var status = DownloadStatus.DOWNLOADING
         var progress = 0
+        var downloaded = false
 
-        val streamUrl = if (rawUrlOrId.contains("youtube.com") || rawUrlOrId.contains("youtu.be") || rawUrlOrId.startsWith("yt_") || rawUrlOrId.length == 11) {
-            YouTubeService().resolveStreamUrl(rawUrlOrId, isAudioOnly = (type == DownloadType.AUDIO))
-        } else {
-            rawUrlOrId
+        val isYouTube = rawUrlOrId.contains("youtube.com") || rawUrlOrId.contains("youtu.be") ||
+            rawUrlOrId.startsWith("yt_") || rawUrlOrId.length == 11
+
+        // 1. Para audio de YouTube, priorizar stream AAC puro desde HLS VISIONOS (sin bloqueos 403)
+        if (isYouTube && type == DownloadType.AUDIO) {
+            try {
+                val cleanId = YouTubeService.cleanVideoId(rawUrlOrId)
+                val yt = YouTubeService()
+                val bundle = yt.resolveVideoStreams(cleanId)
+                val hlsUrl = bundle?.hlsManifestUrl
+                if (!hlsUrl.isNullOrEmpty()) {
+                    val hlsInfo = yt.parseHlsMasterPlaylist(hlsUrl)
+                    val audioPl = hlsInfo?.audioPlaylistUrl
+                    if (!audioPl.isNullOrEmpty()) {
+                        val tempAac = File(baseDir, "tmp_${id}_audio.aac")
+                        val okSegs = downloadHlsPlaylistToFile(audioPl, tempAac, 0, 90, onProgress)
+                        if (okSegs && tempAac.exists() && tempAac.length() > 50000) {
+                            onProgress(95)
+                            val remuxOk = Mp3Converter.remuxAacToM4a(
+                                inputPath = tempAac.absolutePath,
+                                outputPath = originalFile.absolutePath,
+                                context = context,
+                                title = title,
+                                artist = cleanArtist
+                            )
+                            tempAac.delete()
+                            if (remuxOk && originalFile.exists() && originalFile.length() > 50000) {
+                                downloaded = true
+                                Log.i(TAG, "Audio HLS remuxado a M4A con éxito: ${originalFile.absolutePath}")
+                            }
+                        } else {
+                            tempAac.delete()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Fallo descarga audio HLS, usando fallback ANDROID: ${e.message}")
+            }
         }
-        Log.i(TAG, "Stream URL resuelto ($type): $streamUrl")
 
-        if (streamUrl.isNullOrEmpty()) {
-            Log.e(TAG, "No se pudo obtener URL de stream para $rawUrlOrId")
-            return@withContext DownloadRecord(
-                id = id,
-                title = title,
-                artist = cleanArtist,
-                type = type,
-                sourceUrl = rawUrlOrId,
-                originalPath = "",
-                status = DownloadStatus.ERROR,
-                progress = 0
-            )
+        // 2. Fallback directo (ANDROID itag 18 para YouTube o URL directa para SoundCloud)
+        if (!downloaded) {
+            val streamUrl = if (isYouTube) {
+                YouTubeService().resolveStreamUrl(rawUrlOrId, isAudioOnly = (type == DownloadType.AUDIO))
+            } else {
+                rawUrlOrId
+            }
+            Log.i(TAG, "Stream URL resuelto ($type): $streamUrl")
+
+            if (!streamUrl.isNullOrEmpty()) {
+                downloaded = downloadStreamToFile(streamUrl, originalFile, 0, 100, onProgress)
+            } else {
+                Log.e(TAG, "No se pudo obtener URL de stream para $rawUrlOrId")
+            }
         }
 
-        val success = downloadStreamToFile(streamUrl, originalFile, 0, 100, onProgress)
-        if (success && originalFile.exists() && originalFile.length() > 50000) {
+        if (downloaded && originalFile.exists() && originalFile.length() > 50000) {
             status = DownloadStatus.READY
             progress = 100
             onProgress(100)
@@ -157,9 +192,10 @@ object AudioVideoDownloader {
 
         Log.i(TAG, "Iniciando descarga de video ($targetResolution): $title - $cleanArtist")
         val cleanId = YouTubeService.cleanVideoId(rawUrlOrId)
-        val bundle = YouTubeService().resolveVideoStreams(cleanId)
+        val yt = YouTubeService()
+        val bundle = yt.resolveVideoStreams(cleanId)
 
-        if (bundle == null || bundle.formats.isEmpty()) {
+        if (bundle == null || (bundle.formats.isEmpty() && bundle.hlsManifestUrl.isNullOrEmpty())) {
             Log.w(TAG, "No se obtuvieron streams para resolución múltiple. Usando fallback estándar.")
             return@withContext download(context, rawUrlOrId, title, DownloadType.VIDEO, cleanArtist, onProgress)
         }
@@ -171,33 +207,76 @@ object AudioVideoDownloader {
         val progressiveFormat = downloadableFormats.find { it.isProgressive }
         var status = DownloadStatus.DOWNLOADING
 
-        // Si el usuario eligió 360p y hay stream progresivo disponible, descargarlo directamente
+        // 1. Si el usuario eligió 360p y hay stream progresivo directo disponible, descargarlo directo
         if (targetResolution.equals("360p", ignoreCase = true) && progressiveFormat != null) {
             Log.i(TAG, "Descargando stream progresivo directo 360p")
             val ok = downloadStreamToFile(progressiveFormat.videoUrl, finalFile, 0, 100, onProgress)
             status = if (ok && finalFile.exists() && finalFile.length() > 50000) DownloadStatus.READY else DownloadStatus.ERROR
-        } else if (downloadableFormats.isNotEmpty()) {
-            // Buscar el formato que mejor coincida con la resolución deseada
+        }
+
+        // 2. Descarga REAL en HD/FullHD (1080p, 720p, 480p, 360p) vía HLS VISIONOS (sin bloqueos 403)
+        if (status != DownloadStatus.READY && !bundle.hlsManifestUrl.isNullOrEmpty()) {
+            try {
+                val hlsInfo = yt.parseHlsMasterPlaylist(bundle.hlsManifestUrl)
+                if (hlsInfo != null && hlsInfo.videoPlaylistsByQuality.isNotEmpty() && !hlsInfo.audioPlaylistUrl.isNullOrEmpty()) {
+                    val vMap = hlsInfo.videoPlaylistsByQuality
+                    val videoPl = vMap[targetResolution]
+                        ?: when (targetResolution) {
+                            "1080p" -> vMap["1080p"] ?: vMap["720p"] ?: vMap["480p"] ?: vMap["360p"]
+                            "720p" -> vMap["720p"] ?: vMap["480p"] ?: vMap["360p"]
+                            "480p" -> vMap["480p"] ?: vMap["360p"]
+                            else -> vMap["360p"] ?: vMap.values.firstOrNull()
+                        }
+
+                    if (!videoPl.isNullOrEmpty()) {
+                        Log.i(TAG, "Descargando video REAL ($targetResolution) desde HLS VISIONOS...")
+                        val tempVideo = File(baseDir, "tmp_${id}_video.ts")
+                        val tempAudio = File(baseDir, "tmp_${id}_audio.aac")
+
+                        val vOk = downloadHlsPlaylistToFile(videoPl, tempVideo, 0, 65, onProgress)
+                        if (vOk && tempVideo.exists() && tempVideo.length() > 50000) {
+                            val aOk = downloadHlsPlaylistToFile(hlsInfo.audioPlaylistUrl, tempAudio, 65, 90, onProgress)
+                            if (aOk && tempAudio.exists() && tempAudio.length() > 10000) {
+                                onProgress(92)
+                                val muxOk = Mp3Converter.muxVideoAndAudio(
+                                    videoPath = tempVideo.absolutePath,
+                                    audioPath = tempAudio.absolutePath,
+                                    outputPath = finalFile.absolutePath,
+                                    context = context,
+                                    isHlsSource = true
+                                )
+                                if (muxOk && finalFile.exists() && finalFile.length() > 50000) {
+                                    status = DownloadStatus.READY
+                                    onProgress(100)
+                                    Log.i(TAG, "Video REAL ($targetResolution) completado con éxito: ${finalFile.absolutePath}")
+                                }
+                            }
+                        }
+                        tempVideo.delete()
+                        tempAudio.delete()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Fallo descarga HLS ($targetResolution): ${e.message}")
+            }
+        }
+
+        // 3. Fallback adaptativo/progresivo clásico si HLS no estuvo disponible
+        if (status != DownloadStatus.READY && downloadableFormats.isNotEmpty()) {
             val selectedFormat = downloadableFormats.find { it.qualityLabel.equals(targetResolution, ignoreCase = true) }
                 ?: downloadableFormats.find { it.qualityLabel.contains(targetResolution.replace("p", "")) }
                 ?: downloadableFormats.first()
 
-            Log.i(TAG, "Intentando descarga en alta definición: itag=${selectedFormat.itag}, res=${selectedFormat.qualityLabel}, isProgressive=${selectedFormat.isProgressive}")
+            Log.i(TAG, "Fallback formato adaptativo: itag=${selectedFormat.itag}, res=${selectedFormat.qualityLabel}")
 
             if (selectedFormat.isProgressive) {
-                // Video y audio ya combinados
                 val ok = downloadStreamToFile(selectedFormat.videoUrl, finalFile, 0, 100, onProgress)
                 status = if (ok && finalFile.exists() && finalFile.length() > 50000) DownloadStatus.READY else DownloadStatus.ERROR
             } else {
-                // Formato adaptativo de alta definición (1080p, 720p, 480p)
                 val audioUrl = selectedFormat.audioUrl ?: bundle.audioUrl
-                if (audioUrl.isNullOrEmpty()) {
-                    val ok = downloadStreamToFile(selectedFormat.videoUrl, finalFile, 0, 100, onProgress)
-                    status = if (ok && finalFile.exists() && finalFile.length() > 50000) DownloadStatus.READY else DownloadStatus.ERROR
-                } else {
+                if (!audioUrl.isNullOrEmpty()) {
                     val tempVideo = File(baseDir, "tmp_${id}_video.mp4")
                     val tempAudio = File(baseDir, "tmp_${id}_audio.m4a")
-
                     val videoOk = downloadStreamToFile(selectedFormat.videoUrl, tempVideo, 0, 70, onProgress)
                     if (videoOk && tempVideo.exists() && tempVideo.length() > 50000) {
                         val audioOk = downloadStreamToFile(audioUrl, tempAudio, 70, 90, onProgress)
@@ -209,23 +288,14 @@ object AudioVideoDownloader {
                                 outputPath = finalFile.absolutePath,
                                 context = context
                             )
-                            status = if (muxOk && finalFile.exists() && finalFile.length() > 50000) {
+                            if (muxOk && finalFile.exists() && finalFile.length() > 50000) {
+                                status = DownloadStatus.READY
                                 onProgress(100)
-                                DownloadStatus.READY
-                            } else {
-                                DownloadStatus.ERROR
                             }
-                        } else {
-                            Log.w(TAG, "Audio adaptativo no disponible")
-                            tempVideo.delete()
-                            tempAudio.delete()
-                            status = DownloadStatus.ERROR
                         }
-                    } else {
-                        Log.w(TAG, "Video adaptativo no disponible o restringido")
-                        tempVideo.delete()
-                        status = DownloadStatus.ERROR
                     }
+                    tempVideo.delete()
+                    tempAudio.delete()
                 }
             }
         }
@@ -354,6 +424,100 @@ object AudioVideoDownloader {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error de red al descargar stream: ${e.message}", e)
+            return false
+        }
+    }
+
+    /**
+     * Descarga todos los segmentos de una playlist HLS (.m3u8) secuencialmente en un archivo temporal.
+     * Garantiza descargas reales en 1080p/720p/480p y audio AAC sin bloqueos HTTP 403.
+     */
+    private fun downloadHlsPlaylistToFile(
+        playlistUrl: String,
+        targetFile: File,
+        startProgress: Int,
+        endProgress: Int,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        try {
+            val conn = (URL(playlistUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                setRequestProperty("User-Agent", YouTubeService.USER_AGENT_VISIONOS)
+                connectTimeout = 12000
+                readTimeout = 20000
+            }
+            if (conn.responseCode !in 200..299) {
+                Log.e(TAG, "Error HTTP ${conn.responseCode} leyendo playlist HLS")
+                conn.disconnect()
+                return false
+            }
+            val playlistText = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val segmentUrls = mutableListOf<String>()
+            val initMatch = Regex("#EXT-X-MAP:URI=\"([^\"]+)\"").find(playlistText)
+            initMatch?.groupValues?.get(1)?.let { segmentUrls.add(it) }
+
+            for (line in playlistText.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.startsWith("http")) {
+                    segmentUrls.add(trimmed)
+                }
+            }
+
+            if (segmentUrls.isEmpty()) {
+                Log.e(TAG, "Playlist HLS sin segmentos")
+                return false
+            }
+
+            val progressRange = (endProgress - startProgress).coerceAtLeast(1)
+            var lastReported = startProgress
+            val buffer = ByteArray(65536)
+
+            FileOutputStream(targetFile).use { output ->
+                segmentUrls.forEachIndexed { idx, segUrl ->
+                    var segOk = false
+                    for (attempt in 1..2) {
+                        var segConn: HttpURLConnection? = null
+                        try {
+                            segConn = (URL(segUrl).openConnection() as HttpURLConnection).apply {
+                                requestMethod = "GET"
+                                setRequestProperty("User-Agent", YouTubeService.USER_AGENT_VISIONOS)
+                                connectTimeout = 12000
+                                readTimeout = 25000
+                            }
+                            if (segConn.responseCode in 200..299) {
+                                segConn.inputStream.use { input ->
+                                    var bytes: Int
+                                    while (input.read(buffer).also { bytes = it } != -1) {
+                                        output.write(buffer, 0, bytes)
+                                    }
+                                }
+                                segOk = true
+                                break
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Reintento $attempt segmento $idx: ${e.message}")
+                        } finally {
+                            segConn?.disconnect()
+                        }
+                    }
+                    if (!segOk) {
+                        Log.e(TAG, "Fallo descargando segmento HLS $idx/${segmentUrls.size}")
+                        return false
+                    }
+                    val p = startProgress + (((idx + 1) * progressRange) / segmentUrls.size).coerceIn(0, progressRange)
+                    if (p > lastReported) {
+                        lastReported = p
+                        onProgress(p)
+                    }
+                }
+                output.flush()
+            }
+
+            return targetFile.exists() && targetFile.length() > 50000
+        } catch (e: Exception) {
+            Log.e(TAG, "Excepción descargando playlist HLS: ${e.message}", e)
             return false
         }
     }

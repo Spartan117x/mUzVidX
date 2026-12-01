@@ -87,7 +87,8 @@ object Mp3Converter {
         videoPath: String,
         audioPath: String,
         outputPath: String,
-        context: Context? = null
+        context: Context? = null,
+        isHlsSource: Boolean = false
     ): Boolean = withContext(Dispatchers.IO) {
         val vFile = File(videoPath)
         val aFile = File(audioPath)
@@ -103,13 +104,17 @@ object Mp3Converter {
             return@withContext false
         }
 
-        val args = arrayOf(
+        val argsList = mutableListOf(
             "-i", videoPath,
             "-i", audioPath,
-            "-c", "copy",
-            "-threads", "4",
-            "-y", outputPath
+            "-c", "copy"
         )
+        if (isHlsSource) {
+            argsList.add("-bsf:a")
+            argsList.add("aac_adtstoasc")
+        }
+        argsList.addAll(listOf("-movflags", "+faststart", "-threads", "4", "-y", outputPath))
+        val args = argsList.toTypedArray()
         Log.i(TAG, "Iniciando muxing de video + audio: ${vFile.name} + ${aFile.name} -> ${outFile.name}")
         try {
             val session = FFmpegKit.executeWithArguments(args)
@@ -140,6 +145,55 @@ object Mp3Converter {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Excepción durante muxing de video y audio: ${e.message}", e)
+            false
+        }
+    }
+
+    /**
+     * Remuxea un stream ADTS AAC descargado desde HLS a un contenedor M4A estándar con metadatos.
+     */
+    suspend fun remuxAacToM4a(
+        inputPath: String,
+        outputPath: String,
+        context: Context? = null,
+        title: String? = null,
+        artist: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val inFile = File(inputPath)
+        if (!inFile.exists() || inFile.length() < 1000) return@withContext false
+        val outFile = File(outputPath)
+        outFile.parentFile?.mkdirs()
+
+        val argsList = mutableListOf(
+            "-i", inputPath,
+            "-vn",
+            "-c:a", "copy",
+            "-bsf:a", "aac_adtstoasc"
+        )
+        if (!title.isNullOrBlank()) {
+            argsList.add("-metadata")
+            argsList.add("title=$title")
+        }
+        val cleanArtist = artist?.trim()?.replace(Regex("(?i)\\s*-\\s*topic|vevo"), "")?.trim()
+        if (!cleanArtist.isNullOrBlank() && !cleanArtist.equals("Oficial", true) && !cleanArtist.equals("Video Oficial", true)) {
+            argsList.add("-metadata")
+            argsList.add("artist=$cleanArtist")
+        }
+        argsList.addAll(listOf("-movflags", "+faststart", "-y", outputPath))
+
+        try {
+            val session = FFmpegKit.executeWithArguments(argsList.toTypedArray())
+            val ok = (session?.returnCode?.isValueSuccess == true) && outFile.exists() && outFile.length() > 50000
+            if (ok) {
+                context?.let { ctx ->
+                    try {
+                        MediaScannerConnection.scanFile(ctx, arrayOf(outputPath), arrayOf("audio/mp4"), null)
+                    } catch (_: Exception) {}
+                }
+            }
+            ok
+        } catch (e: Exception) {
+            Log.e(TAG, "Excepción remuxando AAC a M4A: ${e.message}", e)
             false
         }
     }

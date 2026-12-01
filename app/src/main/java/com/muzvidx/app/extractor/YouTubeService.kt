@@ -30,6 +30,11 @@ data class VideoStreamsBundle(
     val defaultStreamUrl: String
 )
 
+data class HlsStreamsInfo(
+    val audioPlaylistUrl: String?,
+    val videoPlaylistsByQuality: Map<String, String>
+)
+
 class YouTubeService {
 
     companion object {
@@ -43,7 +48,7 @@ class YouTubeService {
             "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)"
         private const val USER_AGENT_ANDROID =
             "com.google.android.youtube/21.03.36(Linux; U; Android 16; en_US; SM-S908E Build/TP1A.220624.014) gzip"
-        private const val USER_AGENT_VISIONOS =
+        const val USER_AGENT_VISIONOS =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
         @Volatile
@@ -709,33 +714,7 @@ class YouTubeService {
             }
             cleanId = cleanId.removePrefix("yt_").removePrefix("yt_vid_")
 
-            if (isAudioOnly) {
-                // Para solo audio: priorizar cliente IOS (stream puro audio/mp4 M4A/AAC rápido y sin video)
-                val iosPayload = """
-                    {
-                        "videoId": "$cleanId",
-                        "context": {
-                            "client": {
-                                "clientName": "IOS",
-                                "clientVersion": "20.11.6",
-                                "deviceModel": "iPhone10,4",
-                                "hl": "es",
-                                "gl": "US"
-                            }
-                        }
-                    }
-                """.trimIndent()
-
-                val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
-                val audioUrl = extractAudioFromPlayerJson(iosJson)
-                if (!audioUrl.isNullOrEmpty()) {
-                    Log.i(TAG, "Stream audio resuelto (IOS): $cleanId")
-                    return@withContext audioUrl
-                }
-            }
-
-            // Cliente ANDROID para stream progresivo (itag 18: video MP4 360p + audio AAC estéreo)
-            // Este stream garantiza HTTP 200 directo sin bloqueos 403, sin ciphers n-sig
+            // 1. Cliente ANDROID para stream progresivo (itag 18: HTTP 200 directo sin bloqueos 403)
             val androidPayload = """
                 {
                     "videoId": "$cleanId",
@@ -758,29 +737,27 @@ class YouTubeService {
                 return@withContext progUrl
             }
 
-            if (!isAudioOnly) {
-                // Fallback: Cliente IOS si no hubo progresivo
-                val iosPayload = """
-                    {
-                        "videoId": "$cleanId",
-                        "context": {
-                            "client": {
-                                "clientName": "IOS",
-                                "clientVersion": "20.11.6",
-                                "deviceModel": "iPhone10,4",
-                                "hl": "es",
-                                "gl": "US"
-                            }
+            // 2. Fallback: Cliente IOS
+            val iosPayload = """
+                {
+                    "videoId": "$cleanId",
+                    "context": {
+                        "client": {
+                            "clientName": "IOS",
+                            "clientVersion": "20.11.6",
+                            "deviceModel": "iPhone10,4",
+                            "hl": "es",
+                            "gl": "US"
                         }
                     }
-                """.trimIndent()
-
-                val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
-                val streamUrl = extractAudioFromPlayerJson(iosJson)
-                if (!streamUrl.isNullOrEmpty()) {
-                    Log.i(TAG, "Stream audio fallback resuelto (IOS): $cleanId")
-                    return@withContext streamUrl
                 }
+            """.trimIndent()
+
+            val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
+            val streamUrl = extractAudioFromPlayerJson(iosJson)
+            if (!streamUrl.isNullOrEmpty()) {
+                Log.i(TAG, "Stream audio fallback resuelto (IOS): $cleanId")
+                return@withContext streamUrl
             }
 
             null
@@ -994,6 +971,66 @@ class YouTubeService {
                 )
             } catch (e: Exception) {
                 Log.e(TAG, "Error resolving video streams for $cleanId: ${e.message}", e)
+                null
+            }
+        }
+
+    /**
+     * Descarga y analiza el manifiesto HLS maestro (VISIONOS) para extraer las playlists
+     * reales por resolución (1080p, 720p, 480p, 360p, 240p) y el stream de audio AAC puro.
+     */
+    suspend fun parseHlsMasterPlaylist(hlsManifestUrl: String): HlsStreamsInfo? =
+        withContext(Dispatchers.IO) {
+            try {
+                val conn = (URL(hlsManifestUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", USER_AGENT_VISIONOS)
+                    connectTimeout = 10000
+                    readTimeout = 15000
+                }
+                if (conn.responseCode !in 200..299) {
+                    conn.disconnect()
+                    return@withContext null
+                }
+                val content = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+
+                val lines = content.lines()
+                var bestAudioUrl: String? = null
+                val videoMap = mutableMapOf<String, String>()
+                val h264Qualities = mutableSetOf<String>()
+
+                for (i in lines.indices) {
+                    val line = lines[i].trim()
+                    if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO")) {
+                        val uriMatch = Regex("URI=\"([^\"]+)\"").find(line)
+                        val uri = uriMatch?.groupValues?.get(1)
+                        if (!uri.isNullOrEmpty()) {
+                            if (bestAudioUrl == null || line.contains("mp4a.40.2") || line.contains("DEFAULT=YES")) {
+                                bestAudioUrl = uri
+                            }
+                        }
+                    } else if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                        val nextUrl = lines.getOrNull(i + 1)?.trim()
+                        if (nextUrl.isNullOrEmpty() || !nextUrl.startsWith("http")) continue
+
+                        val resMatch = Regex("RESOLUTION=\\d+x(\\d+)").find(line)
+                        val height = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: continue
+                        val qLabel = "${height}p"
+                        val isH264 = line.contains("avc1", ignoreCase = true)
+
+                        // Preferir H.264 (avc1) para máxima compatibilidad MP4
+                        if (!videoMap.containsKey(qLabel) || (isH264 && !h264Qualities.contains(qLabel))) {
+                            videoMap[qLabel] = nextUrl
+                            if (isH264) h264Qualities.add(qLabel)
+                        }
+                    }
+                }
+
+                Log.i(TAG, "HLS Master analizado: audio=${!bestAudioUrl.isNullOrEmpty()}, calidades=${videoMap.keys}")
+                HlsStreamsInfo(audioPlaylistUrl = bestAudioUrl, videoPlaylistsByQuality = videoMap)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error parsing HLS master playlist: ${e.message}")
                 null
             }
         }
