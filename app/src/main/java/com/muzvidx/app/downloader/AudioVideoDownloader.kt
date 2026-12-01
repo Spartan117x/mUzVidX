@@ -1,8 +1,11 @@
 package com.muzvidx.app.downloader
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import com.muzvidx.app.converter.Mp3Converter
 import com.muzvidx.app.extractor.YouTubeService
@@ -318,18 +321,14 @@ object AudioVideoDownloader {
             }
         }
 
+        var finalOutputPath = ""
         if (status == DownloadStatus.READY) {
-            try {
-                MediaScannerConnection.scanFile(
-                    context,
-                    arrayOf(finalFile.absolutePath),
-                    arrayOf("video/mp4")
-                ) { path, uri ->
-                    Log.i(TAG, "MediaScanner indexó video: $path -> $uri")
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "MediaScanner error: ${e.message}")
-            }
+            finalOutputPath = publishToPublicMediaFolder(
+                context = context,
+                sourceFile = finalFile,
+                isVideo = true,
+                mimeType = "video/mp4"
+            )
         } else {
             finalFile.delete()
         }
@@ -340,7 +339,7 @@ object AudioVideoDownloader {
             artist = cleanArtist,
             type = DownloadType.VIDEO,
             sourceUrl = rawUrlOrId,
-            originalPath = if (status == DownloadStatus.READY) finalFile.absolutePath else "",
+            originalPath = if (status == DownloadStatus.READY) finalOutputPath else "",
             status = status,
             progress = if (status == DownloadStatus.READY) 100 else 0
         )
@@ -520,5 +519,96 @@ object AudioVideoDownloader {
             Log.e(TAG, "Excepción descargando playlist HLS: ${e.message}", e)
             return false
         }
+    }
+
+    /**
+     * Publica un archivo descargado (MP3, M4A o MP4) en las carpetas públicas visibles de medios:
+     * - Audio: Música/mUzVidX (Music/mUzVidX)
+     * - Video: Películas/mUzVidX (Movies/mUzVidX)
+     * Esto permite que cualquier gestor de archivos, galería o app de mensajería pueda verlo y compartirlo.
+     */
+    fun publishToPublicMediaFolder(
+        context: Context,
+        sourceFile: File,
+        isVideo: Boolean,
+        mimeType: String
+    ): String {
+        if (!sourceFile.exists() || sourceFile.length() < 1000) return sourceFile.absolutePath
+        val subFolder = if (isVideo) "${Environment.DIRECTORY_MOVIES}/mUzVidX" else "${Environment.DIRECTORY_MUSIC}/mUzVidX"
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val collection = if (isVideo) {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, subFolder)
+                    if (!isVideo) {
+                        put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                    }
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(collection, values)
+                if (uri != null) {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        sourceFile.inputStream().use { input ->
+                            input.copyTo(out, 65536)
+                        }
+                    }
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }
+                    resolver.update(uri, doneValues, null, null)
+
+                    var publicPath: String? = null
+                    resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                            if (idx >= 0) publicPath = c.getString(idx)
+                        }
+                    }
+
+                    if (!publicPath.isNullOrEmpty()) {
+                        val pubFile = File(publicPath!!)
+                        if (pubFile.exists() && pubFile.canRead() && pubFile.length() > 1000) {
+                            Log.i(TAG, "Publicado en directorio público visible: $publicPath")
+                            if (sourceFile.absolutePath != pubFile.absolutePath) {
+                                sourceFile.delete()
+                            }
+                            return pubFile.absolutePath
+                        }
+                    }
+                }
+            } else {
+                val basePublic = Environment.getExternalStoragePublicDirectory(
+                    if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_MUSIC
+                )
+                val destDir = File(basePublic, "mUzVidX")
+                if (!destDir.exists()) destDir.mkdirs()
+                val destFile = File(destDir, sourceFile.name)
+                if (destDir.canWrite()) {
+                    sourceFile.copyTo(destFile, overwrite = true)
+                    if (destFile.exists() && destFile.length() > 1000) {
+                        MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), arrayOf(mimeType), null)
+                        if (sourceFile.absolutePath != destFile.absolutePath) {
+                            sourceFile.delete()
+                        }
+                        return destFile.absolutePath
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "No se pudo publicar en carpeta pública, manteniendo ruta interna: ${e.message}")
+        }
+
+        try {
+            MediaScannerConnection.scanFile(context, arrayOf(sourceFile.absolutePath), arrayOf(mimeType), null)
+        } catch (_: Exception) {}
+        return sourceFile.absolutePath
     }
 }

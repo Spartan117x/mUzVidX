@@ -119,6 +119,16 @@ class SearchResultsAdapter(
         notifyDataSetChanged()
     }
 
+    fun appendResults(allResults: List<SearchResult>, addedCount: Int) {
+        val oldSize = (allResults.size - addedCount).coerceAtLeast(0)
+        results = allResults
+        if (addedCount > 0 && oldSize > 0) {
+            notifyItemRangeInserted(oldSize, addedCount)
+        } else {
+            notifyDataSetChanged()
+        }
+    }
+
     private fun formatDuration(sec: Long): String {
         if (sec <= 0) return "▶"
         val min = sec / 60

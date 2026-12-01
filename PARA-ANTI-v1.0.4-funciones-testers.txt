@@ -1,0 +1,113 @@
+PARA ANTI — mUzVidX: todo lo que pidieron los testers en Facebook (reunido 2026-12-01)
+====================================================================================
+Fuentes leídas en vivo: publicación del 18 nov en Claude Code en Español
+(post 1874941480607915, 53 comentarios contando respuestas, 220 reacciones),
+v1.0.1 (1875588607209869, 2 comentarios), v1.0.2 (1885840399518023, 16 comentarios)
+y v1.0.3 (1889433619158701, comentarios de Allan Belt). Los posts de la v1.0.1
+en los demás grupos no tienen comentarios. Las respuestas a los comentarios no
+se pueden leer con la herramienta de Facebook, solo los comentarios principales.
+También: sugerencia de Alex Melgar por Messenger (nombres de descarga).
+
+REGLA: en el release y en los anuncios NO va nada de IAs, asistentes ni agentes de IA.
+
+A) PARA IMPLEMENTAR (lo que pidieron los testers, en orden de más pedido)
+---------------------------------------------------------------------------
+1. LISTAS DE REPRODUCCIÓN (2 personas lo pidieron)
+   - Frank Aguilar Ramírez (v1.0.2): al buscar un cantante solo se reproduce
+     todo de él; que al buscar se genere una playlist con canciones del artista
+     mezcladas con música similar de otros artistas, para descubrir música.
+   - Jose Rockolas (v1.0.2): poder agregar a la playlist mientras suena algo:
+     mantener presionado el resultado de una nueva búsqueda o un botón para
+     agregar a la playlist.
+   -> Implementar: playlists creables, agregar canción a playlist desde la
+      búsqueda (mantener presionado o botón), y playlist generada de artista +
+      similares.
+
+2. TRANSMITIR A LA TV / CHROMECAST
+   - Rick Victorio (v1.0.2): "Esta muy buena, le falta la opcion para
+     transmitir, para los que tienen chromecast".
+   -> Implementar: botón Cast (Chromecast) para mandar audio/video a la TV.
+
+3. MÁS RESULTADOS EN LA BÚSQUEDA
+   - Allan Belt (v1.0.3): "tiene poca librería de musica puse iron maiden
+     que tiene cientos de canciones" — la búsqueda devuelve pocos resultados.
+   -> Implementar: más resultados por búsqueda (paginación / cargar más),
+      que artistas con mucho catálogo muestren mucho más que un puñado.
+
+4. LETRA DE LAS CANCIONES
+   - Juan Percas (18 nov): "Tiene la letra de las canciones así como
+     YouTube música o Spotify?"
+   -> Implementar: mostrar la letra de la canción que suena (como YouTube
+      Music / Spotify).
+
+5. DESCARGAS EN CARPETA ACCESIBLE Y COMPARTIR
+   - Diman Ap (v1.0.2): "Falta ver dónde se guarda el MP3, en una carpeta
+     popular (permisos de almacenamiento) y que se pueda compartir el MP3
+     o vídeo".
+   -> Implementar: opción de guardar en una carpeta pública visible
+      (Descargas/Música) y botón Compartir en cada descarga (MP3 y MP4).
+      OJO: hoy las descargas van a la carpeta privada de la app
+      (Android/data/com.muzvidx.app/files/...), que otras apps no ven.
+
+6. VERSIÓN PARA PC
+   - Robertho Arellano (v1.0.2): "Vale ena pc?" (preguntó si funciona en PC).
+   -> Valorar: versión para Windows/PC. No es un cambio chico; decidir si
+      entra en esta versión o queda para después.
+
+7. PUBLICAR EN F-DROID
+   - Fernando Montoya (18 nov): "Subelo a f droid".
+   -> Publicar la app en F-Droid (tienda libre). Requiere revisar que el
+      código y las dependencias cumplan sus reglas.
+
+8. SPOTIFY
+   - Damian Fuenzalida (18 nov): "uno asi pa Spotify".
+   -> Valorar: una versión/añadido con Spotify. Decidir si entra o no.
+
+9. TV SAMSUNG (TIZEN) Y LG (webOS)
+   - Nick Vandeli (18 nov): "Sirve para un tv smart tv de samsung con
+     tizen os de sistema operativo?"
+   - Iván Hernández R y Jesús Vilchez Cori (18 nov): "Da para LG?"
+   -> Hoy solo hay Android TV / Google TV. Valorar si se puede una versión
+      para Tizen (Samsung) y webOS (LG), o responder que por ahora solo
+      Android TV.
+
+10. NO SE INSTALA EN TV BOX (nuevo, 2026-12-01 05:44)
+   - David Ore (v1.0.3): "Lo probe en el cel. Pero no pude instalarlo
+     en mi tv box."
+   -> Revisar por qué la APK no instala en TV box Android (aunque en el
+      celular sí): ¿falta declarar leanback, pide pantalla táctil, ABI,
+      o el instalador del TV box la rechaza? Probar la instalación en un
+      TV box y corregir el manifiesto si hace falta.
+
+B) YA HECHO (no volver a pedirlo)
+----------------------------------
+- Android TV / Google TV con la misma APK: lo pidió DaNiel Garcia G Bicampeon
+  (18 nov) y se hizo en la v1.0.2.
+- Descargas con título completo y artista: lo pidió Alex Melgar por Messenger
+  y se hizo en la v1.0.1.
+- Video exacto de la canción pedida: se hizo en la v1.0.1.
+
+C) PENDIENTE DE ACLARAR (reporte de error sin detalle)
+------------------------------------------------------
+- Gersson F Soncco (18 nov): "Me sale este mensaje" (con captura, sin texto
+  del mensaje en el comentario; las respuestas no se pueden leer con la
+  herramienta). Si vuelve a aparecer, pedirle captura del mensaje.
+
+D) FUERA DE ALCANCE / SOLO PREGUNTAS (no es función para implementar)
+----------------------------------------------------------------------
+- Augustus Cuellar (18 nov): "hola funciona para netflix?" — No, la app es
+  de YouTube + SoundCloud, no Netflix.
+- Guillermo Seashell (18 nov): "podrias explicar los pasos para compilar
+  el apk" — Es documentación, no función de la app.
+- Manuel Olivera, M Fragoso Chavez, Carlos Baeza (18 nov): cómo se descarga
+  desde GitHub — Es ayuda/instrucciones, no función de la app.
+- Carlos Chávez Gallegos (18 nov): preguntó si no trae virus — Es confianza,
+  no función. La APK se publica desde el GitHub oficial.
+- Emmanuel Silva Alvarez (v1.0.2): "deberías trastearla más antes" — Pide
+  probar más antes de publicar (calidad), no una función concreta.
+- Erik Cárdenas (v1.0.2): "Es mejor q Tizentube para Android TV?" — Pregunta
+  de comparación, no una función.
+
+NOTA: lo de los errores de la v1.0.3 (audio con error, videos sin 1080p/720p
+reales) ya está en otro archivo: PARA-ANTI-v1.0.3-errores-descarga.txt.
+Eso va primero, antes de estas funciones nuevas.

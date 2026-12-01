@@ -16,7 +16,8 @@ import java.io.File
 class DownloadsAdapter(
     private val onPlay: (DownloadEntity) -> Unit,
     private val onDelete: (DownloadEntity) -> Unit = {},
-    private val onConvert: (DownloadEntity) -> Unit = {}
+    private val onConvert: (DownloadEntity) -> Unit = {},
+    private val onShare: (DownloadEntity) -> Unit = {}
 ) : RecyclerView.Adapter<DownloadsAdapter.DownloadViewHolder>() {
 
     private var items: List<DownloadEntity> = emptyList()
@@ -97,12 +98,14 @@ class DownloadsAdapter(
                         ContextCompat.getColor(holder.itemView.context, R.color.accent)
                     )
                     holder.binding.btnPlay.visibility = View.VISIBLE
+                    holder.binding.btnShare.visibility = View.VISIBLE
                 } else {
                     holder.binding.tvStatus.text = "Archivo no encontrado"
                     holder.binding.tvStatus.setTextColor(
                         ContextCompat.getColor(holder.itemView.context, R.color.status_error)
                     )
                     holder.binding.btnPlay.visibility = View.GONE
+                    holder.binding.btnShare.visibility = View.GONE
                 }
                 holder.binding.progressBar.visibility = View.GONE
             }
@@ -113,10 +116,12 @@ class DownloadsAdapter(
                 )
                 holder.binding.progressBar.visibility = View.GONE
                 holder.binding.btnPlay.visibility = View.GONE
+                holder.binding.btnShare.visibility = View.GONE
             }
         }
 
         applyTouchFeedback(holder.binding.btnPlay)
+        applyTouchFeedback(holder.binding.btnShare)
         applyTouchFeedback(holder.binding.btnDelete)
         applyTouchFeedback(holder.binding.btnConvertMp3)
 
@@ -128,7 +133,7 @@ class DownloadsAdapter(
                 v.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120).start()
             }
         }
-        listOf(holder.binding.btnPlay, holder.binding.btnDelete, holder.binding.btnConvertMp3).forEach { btn ->
+        listOf(holder.binding.btnPlay, holder.binding.btnShare, holder.binding.btnDelete, holder.binding.btnConvertMp3).forEach { btn ->
             btn.setOnFocusChangeListener { v, hasFocus ->
                 if (hasFocus) {
                     v.animate().scaleX(1.15f).scaleY(1.15f).setDuration(100).start()
@@ -154,6 +159,7 @@ class DownloadsAdapter(
             }
         }
 
+        holder.binding.btnShare.setOnClickListener { onShare(item) }
         holder.binding.btnDelete.setOnClickListener { onDelete(item) }
         holder.binding.btnConvertMp3.setOnClickListener { onConvert(item) }
     }

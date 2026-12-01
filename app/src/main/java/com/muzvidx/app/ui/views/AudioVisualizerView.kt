@@ -33,6 +33,15 @@ class AudioVisualizerView @JvmOverloads constructor(
         private const val TAG = "AudioVisualizerView"
         const val NUM_BARS = 36
         const val BARS_PER_SECTION = 12 // 12 Graves, 12 Medios, 12 Agudos
+
+        val STYLE_NAMES = listOf(
+            "Estudio",
+            "Cyberpunk",
+            "Fuego Solar",
+            "Aurora Boreal",
+            "Matrix",
+            "Synthwave"
+        )
     }
 
     // Magnitudes objetivo (recibidas de FFT) y magnitudes interpoladas para suavidad
@@ -51,21 +60,74 @@ class AudioVisualizerView @JvmOverloads constructor(
     private var colorTrebleTop = Color.parseColor("#E040FB")   // Violeta Neón
     private var colorTrebleBottom = Color.parseColor("#4A148C") // Púrpura profundo
 
+    private var isLocalMode = false
+    private var currentStyleIndex = 0
+
     fun setLocalTheme(isLocal: Boolean) {
-        if (isLocal) {
-            colorBassTop = Color.parseColor("#FFFFD600")       // Oro eléctrico brillante
-            colorBassBottom = Color.parseColor("#FFFF6D00")    // Naranja ámbar luminoso
-            colorMidTop = Color.parseColor("#FF00FFAA")        // Menta neón brillante
-            colorMidBottom = Color.parseColor("#FF00897B")     // Esmeralda intenso
-            colorTrebleTop = Color.parseColor("#FF18FFFF")     // Cian hielo brillante
-            colorTrebleBottom = Color.parseColor("#FF0277BD")  // Azul brillante
-        } else {
-            colorBassTop = Color.parseColor("#FF1744")
-            colorBassBottom = Color.parseColor("#880E4F")
-            colorMidTop = Color.parseColor("#00E5FF")
-            colorMidBottom = Color.parseColor("#0D47A1")
-            colorTrebleTop = Color.parseColor("#E040FB")
-            colorTrebleBottom = Color.parseColor("#4A148C")
+        isLocalMode = isLocal
+        applyColorStyle(currentStyleIndex)
+    }
+
+    fun applyColorStyle(styleIndex: Int) {
+        currentStyleIndex = ((styleIndex % STYLE_NAMES.size) + STYLE_NAMES.size) % STYLE_NAMES.size
+        when (currentStyleIndex) {
+            1 -> { // Cyberpunk
+                colorBassTop = Color.parseColor("#FF00FF")
+                colorBassBottom = Color.parseColor("#6A0080")
+                colorMidTop = Color.parseColor("#00FFFF")
+                colorMidBottom = Color.parseColor("#006064")
+                colorTrebleTop = Color.parseColor("#D500F9")
+                colorTrebleBottom = Color.parseColor("#311B92")
+            }
+            2 -> { // Fuego Solar
+                colorBassTop = Color.parseColor("#FF1744")
+                colorBassBottom = Color.parseColor("#7F0000")
+                colorMidTop = Color.parseColor("#FF9100")
+                colorMidBottom = Color.parseColor("#BF360C")
+                colorTrebleTop = Color.parseColor("#FFFF00")
+                colorTrebleBottom = Color.parseColor("#F57F17")
+            }
+            3 -> { // Aurora Boreal
+                colorBassTop = Color.parseColor("#00FF87")
+                colorBassBottom = Color.parseColor("#004D40")
+                colorMidTop = Color.parseColor("#00E5FF")
+                colorMidBottom = Color.parseColor("#006064")
+                colorTrebleTop = Color.parseColor("#60EFFF")
+                colorTrebleBottom = Color.parseColor("#1A237E")
+            }
+            4 -> { // Matrix
+                colorBassTop = Color.parseColor("#76FF03")
+                colorBassBottom = Color.parseColor("#1B5E20")
+                colorMidTop = Color.parseColor("#00E676")
+                colorMidBottom = Color.parseColor("#004D40")
+                colorTrebleTop = Color.parseColor("#1DE9B6")
+                colorTrebleBottom = Color.parseColor("#00695C")
+            }
+            5 -> { // Synthwave
+                colorBassTop = Color.parseColor("#FF2A85")
+                colorBassBottom = Color.parseColor("#880E4F")
+                colorMidTop = Color.parseColor("#FF9E00")
+                colorMidBottom = Color.parseColor("#E65100")
+                colorTrebleTop = Color.parseColor("#C77DFF")
+                colorTrebleBottom = Color.parseColor("#3C096C")
+            }
+            else -> { // 0: Estudio (Por defecto)
+                if (isLocalMode) {
+                    colorBassTop = Color.parseColor("#FFFFD600")
+                    colorBassBottom = Color.parseColor("#FFFF6D00")
+                    colorMidTop = Color.parseColor("#FF00FFAA")
+                    colorMidBottom = Color.parseColor("#FF00897B")
+                    colorTrebleTop = Color.parseColor("#FF18FFFF")
+                    colorTrebleBottom = Color.parseColor("#FF0277BD")
+                } else {
+                    colorBassTop = Color.parseColor("#FF1744")
+                    colorBassBottom = Color.parseColor("#880E4F")
+                    colorMidTop = Color.parseColor("#00E5FF")
+                    colorMidBottom = Color.parseColor("#0D47A1")
+                    colorTrebleTop = Color.parseColor("#E040FB")
+                    colorTrebleBottom = Color.parseColor("#4A148C")
+                }
+            }
         }
         invalidate()
     }

@@ -1,0 +1,82 @@
+PARA ANTI — mUzVidX v1.0.3: errores de descarga probados por Hiram en el TANK (2026-12-01)
+====================================================================================
+Probado por Hiram en el TANK con la v1.0.3 instalada (release publicado 2026-12-01 03:28,
+APK 84,514,795 bytes, MD5 ee21ee0f473bc75bd2d9b85700849b3f). Reporte de Hiram, textual:
+"problema con error descarga de audio mas calidad baja en las descargas de video,
+no 1080p reales, no 720p reales, nada de resolucion de calidad real, revisar todos
+estos errores y corregir correctamente las resoluciones, y las descargas reales de
+audio sin error".
+
+REGLA: en el release y en los anuncios NO va nada de IAs, asistentes ni agentes de IA.
+
+1) VIDEO — LA CAUSA YA ESTÁ ENCONTRADA EN EL CÓDIGO (tag v1.0.3)
+----------------------------------------------------------------
+Archivo: app/src/main/java/com/muzvidx/app/downloader/AudioVideoDownloader.kt,
+función downloadVideoWithResolution().
+
+- Cuando la descarga adaptativa (1080p/720p) falla — por ejemplo HTTP 403 en el
+  stream, por fallo del mux con FFmpeg, o porque no baja el audio — el código entra
+  al "FALLBACK INFALIBLE" y descarga el stream progresivo itag 18, que es 360p,
+  pero lo marca como READY con el nombre de archivo "${safeBase}_${targetResolution}_....mp4",
+  el título "$title [$targetResolution]" y el toast "✓ Video descargado (1080p)".
+- Resultado: el usuario pide 1080p y recibe un archivo 360p que dice 1080p.
+  Eso es exactamente lo que Hiram reportó: "no 1080p reales, no 720p reales".
+
+Corrección que se pide:
+a) NUNCA etiquetar el fallback 360p como la resolución pedida. Si cae al
+   progresivo itag 18, el archivo debe llamarse 360p, el título debe decir 360p
+   y el toast debe avisar que bajó a 360p porque la resolución pedida no se pudo
+   descargar. Mejor aún: si la resolución pedida no se puede entregar, marcar
+   ERROR y avisar, en vez de entregar 360p disfrazado.
+b) Arreglar la descarga adaptativa para que 1080p/720p SÍ bajen reales:
+   - Revisar por qué fallan los streams adaptativos del cliente IOS (itag 137
+     para 1080p, 136 para 720p): loguear el HTTP real en downloadStreamToFile
+     ("Error HTTP 403...") y verificar si la URL necesita más headers
+     (además del User-Agent: Referer/Origin de YouTube) o si viene sin "url"
+     y solo con signatureCipher.
+   - El manifiesto HLS maestro VISIONOS ya se obtiene en
+     YouTubeService.resolveVideoStreams() pero nunca se usa para descargar:
+     downloadableFormats filtra todo lo que tenga ".m3u8" o "manifest".
+     Usarlo como vía real de HD: parsear el master m3u8, tomar la variante
+     1080p/720p y descargar sus segmentos, en vez de depender solo de los
+     adaptiveFormats de IOS.
+c) Verificar la resolución REAL del archivo descargado antes de marcar READY
+   (con FFmpeg/MediaMetadataRetriever: ancho x alto) y guardar esa resolución
+   real en el registro, no la pedida. Si no coincide, no decir que es 1080p.
+d) Probar en el TANK con un video que sí tenga 1080p: descargar en 1080p y en
+   720p y comprobar el archivo final con sus dimensiones reales (1920x1080 y
+   1280x720) y que tenga audio.
+
+2) AUDIO — ERROR AL DESCARGAR (reproducir y revisar con logcat)
+----------------------------------------------------------------
+Síntoma de Hiram: al descargar audio sale error ("Error al descargar audio").
+Ruta del código: DownloadQueueManager.enqueueAudioDownload() ->
+AudioVideoDownloader.download(type=AUDIO) -> YouTubeService.resolveStreamUrl(isAudioOnly=true).
+
+Posibles puntos de fallo, a verificar con logcat en el TANK (filtrar por
+"AudioVideoDownloader" y "YouTubeService"):
+a) resolveStreamUrl audio: el cliente IOS no devuelve URL de audio
+   (adaptiveFormats sin campo "url", solo signatureCipher) -> extractAudioFromPlayerJson
+   devuelve null -> cae al progresivo ANDROID itag 18 -> si ese también falla
+   (403 o vacío), resolveStreamUrl devuelve null y download() marca ERROR con
+   el log "No se pudo obtener URL de stream".
+b) downloadStreamToFile devuelve false por HTTP distinto de 2xx: revisar el log
+   "Error HTTP ..." y qué headers faltan para los googlevideo de IOS.
+c) El archivo baja pero pesa 50000 bytes o menos y download() lo borra y marca
+   ERROR. Revisar ese umbral para audios cortos.
+d) La conversión a MP3 con FFmpeg (Mp3Converter.convertToMp3) es otro paso:
+   si falla, hoy el audio queda como M4A y el toast dice éxito aunque no haya
+   MP3. Que el error de conversión también se reporte como error, no como éxito.
+
+Corrección que se pide: que la descarga de audio funcione sin error en el
+caso normal, con la URL de audio real (mejor bitrate, itag 140/139), y que si
+algo falla el mensaje diga QUÉ falló (sin URL / HTTP 403 / conversión),
+no solo "Error al descargar audio".
+
+3) CÓMO PROBAR ANTES DE ENTREGAR (v1.0.4)
+------------------------------------------
+- En el TANK: descargar 1 audio y convertir a MP3 (que el MP3 exista y suene).
+- Descargar 1 video en 1080p y 1 en 720p y verificar dimensiones reales del
+  archivo (1920x1080 / 1280x720) y que tenga audio.
+- Que el Reproductor Local siga funcionando igual (no tocar LocalPlayerActivity).
+- Versionar como v1.0.4 (versionCode 5) y firmar con la misma llave de siempre.

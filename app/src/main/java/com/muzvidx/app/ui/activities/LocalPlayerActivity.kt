@@ -58,6 +58,7 @@ class LocalPlayerActivity : AppCompatActivity() {
     private var isControlsVisible = true
     private var isEqualizerVisible = false
     private var isVisualizerActive = true
+    private var visualizerStyleIndex = 0
     private var isLandscape = false
     private val scope = CoroutineScope(Dispatchers.Main)
 
@@ -69,8 +70,10 @@ class LocalPlayerActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("muzvidx_prefs", Context.MODE_PRIVATE)
         isVisualizerActive = prefs.getBoolean("visualizer_active", true)
+        visualizerStyleIndex = prefs.getInt("visualizer_style", 0)
 
         binding.visualizerView.setLocalTheme(true)
+        applyVisualizerStyle(visualizerStyleIndex, showToast = false)
 
         PlaybackManager.init(this)
         binding.playerView.player = PlaybackManager.player
@@ -83,6 +86,10 @@ class LocalPlayerActivity : AppCompatActivity() {
         binding.btnRotate.setOnClickListener { toggleOrientation() }
         binding.btnPip.setOnClickListener { enterPipMode() }
         binding.btnVisualizer.setOnClickListener { toggleVisualizer() }
+        binding.btnVisualizerStyle.setOnClickListener {
+            val next = (visualizerStyleIndex + 1) % com.muzvidx.app.ui.views.AudioVisualizerView.STYLE_NAMES.size
+            applyVisualizerStyle(next, showToast = true)
+        }
 
         binding.btnModeAudio.setOnClickListener { setVisualMode(false) }
         binding.btnModeVideo.setOnClickListener { setVisualMode(true) }
@@ -193,6 +200,19 @@ class LocalPlayerActivity : AppCompatActivity() {
 
         binding.btnPlay.post {
             binding.btnPlay.requestFocus()
+        }
+    }
+
+    private fun applyVisualizerStyle(styleIdx: Int, showToast: Boolean) {
+        val names = com.muzvidx.app.ui.views.AudioVisualizerView.STYLE_NAMES
+        visualizerStyleIndex = ((styleIdx % names.size) + names.size) % names.size
+        binding.visualizerView.applyColorStyle(visualizerStyleIndex)
+        val styleName = names[visualizerStyleIndex]
+        binding.btnVisualizerStyle.text = "🎨 $styleName"
+        getSharedPreferences("muzvidx_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("visualizer_style", visualizerStyleIndex).apply()
+        if (showToast) {
+            Toast.makeText(this, "Barras Visuales: $styleName", Toast.LENGTH_SHORT).show()
         }
     }
 
