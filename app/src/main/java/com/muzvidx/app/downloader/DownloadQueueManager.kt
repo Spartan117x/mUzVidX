@@ -72,6 +72,7 @@ object DownloadQueueManager {
                 )
 
                 if (record.status == DownloadStatus.READY && record.originalPath.isNotEmpty()) {
+                    var finalOriginalPath = record.originalPath
                     var mp3Path: String? = null
 
                     if (autoConvertMp3) {
@@ -96,12 +97,29 @@ object DownloadQueueManager {
                             artist = result.artist
                         )
                         if (ok) {
-                            mp3Path = out
+                            mp3Path = AudioVideoDownloader.publishToPublicMediaFolder(
+                                context = appCtx,
+                                sourceFile = File(out),
+                                isVideo = false,
+                                mimeType = "audio/mpeg"
+                            )
+                            // Limpiar M4A intermedio si el MP3 público ya quedó listo
+                            try { File(record.originalPath).delete() } catch (_: Exception) {}
+                            finalOriginalPath = mp3Path
                         }
                     }
 
+                    if (mp3Path == null) {
+                        finalOriginalPath = AudioVideoDownloader.publishToPublicMediaFolder(
+                            context = appCtx,
+                            sourceFile = File(record.originalPath),
+                            isVideo = false,
+                            mimeType = "audio/mp4"
+                        )
+                    }
+
                     val finalEntity = initialEntity.copy(
-                        originalPath = record.originalPath,
+                        originalPath = finalOriginalPath,
                         mp3Path = mp3Path,
                         status = "READY",
                         progress = 100
@@ -220,8 +238,14 @@ object DownloadQueueManager {
                     artist = entity.artist
                 )
                 if (success) {
+                    val publicMp3Path = AudioVideoDownloader.publishToPublicMediaFolder(
+                        context = appCtx,
+                        sourceFile = File(output),
+                        isVideo = false,
+                        mimeType = "audio/mpeg"
+                    )
                     val latest = db.downloadDao().getById(entity.id) ?: entity
-                    db.downloadDao().update(latest.copy(status = "READY", mp3Path = output, progress = 100))
+                    db.downloadDao().update(latest.copy(status = "READY", mp3Path = publicMp3Path, progress = 100))
                     withContext(Dispatchers.Main) {
                         Toast.makeText(appCtx, "MP3 generado con éxito ✓", Toast.LENGTH_SHORT).show()
                         onDone?.invoke()

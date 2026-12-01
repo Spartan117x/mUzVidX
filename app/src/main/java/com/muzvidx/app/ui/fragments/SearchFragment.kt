@@ -34,6 +34,9 @@ class SearchFragment : Fragment() {
 
     private var currentMode: SearchMode = SearchMode.LIBRARY
     private var isSearching = false
+    private var isLoadingMore = false
+    private var nextContinuation: String? = null
+    private var lastQuery: String = ""
     private var currentResults: List<SearchResult> = emptyList()
     private lateinit var adapter: SearchResultsAdapter
     private val ytService = YouTubeService()
@@ -61,6 +64,20 @@ class SearchFragment : Fragment() {
 
         binding.rvResults.layoutManager = LinearLayoutManager(requireContext())
         binding.rvResults.adapter = adapter
+        binding.rvResults.addOnScrollListener(object : androidx.recyclerview.widget.RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: androidx.recyclerview.widget.RecyclerView, dx: Int, dy: Int) {
+                super.onScrolled(recyclerView, dx, dy)
+                if (dy <= 0) return
+                val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+                val totalCount = lm.itemCount
+                val lastVisible = lm.findLastVisibleItemPosition()
+                if (totalCount > 0 && lastVisible >= totalCount - 5 &&
+                    nextContinuation != null && !isLoadingMore && !isSearching
+                ) {
+                    loadMoreResults()
+                }
+            }
+        })
 
         // Selector de 3 Modos: Canciones, Videos Oficiales, Modo Libre
         binding.btnModeLibrary.setOnClickListener {
@@ -227,23 +244,27 @@ class SearchFragment : Fragment() {
         val b = _binding ?: return
         if (isSearching) return
         isSearching = true
+        isLoadingMore = false
+        lastQuery = query
+        nextContinuation = null
         b.btnSearch.isEnabled = false
         b.btnSearch.alpha = 0.6f
         b.tvStatus.visibility = View.VISIBLE
-        b.tvStatus.text = "Buscando \"$query\"…"
+        b.tvStatus.text = "Buscando catálogo completo de \"$query\"…"
 
         lifecycleScope.launch {
             try {
-                val results = withContext(Dispatchers.IO) {
-                    ytService.search(query, currentMode, limit = 30)
+                val page = withContext(Dispatchers.IO) {
+                    ytService.searchPaginated(query, currentMode, continuation = null, targetMinResults = 60)
                 }
 
-                currentResults = results
-                adapter.updateResults(results)
-                updateNavigationPointers(results.isNotEmpty())
+                currentResults = page.results
+                nextContinuation = page.continuation
+                adapter.updateResults(page.results)
+                updateNavigationPointers(page.results.isNotEmpty())
 
                 _binding?.let { bindingRef ->
-                    if (results.isEmpty()) {
+                    if (page.results.isEmpty()) {
                         bindingRef.tvStatus.text = "No se encontraron resultados"
                         bindingRef.tvStatus.visibility = View.VISIBLE
                     } else {
@@ -263,8 +284,35 @@ class SearchFragment : Fragment() {
                 _binding?.let { bindingRef ->
                     bindingRef.btnSearch.isEnabled = true
                     bindingRef.btnSearch.alpha = 1f
-                    bindingRef.tvStatus.visibility = View.GONE
+                    if (currentResults.isNotEmpty()) {
+                        bindingRef.tvStatus.visibility = View.GONE
+                    }
                 }
+            }
+        }
+    }
+
+    private fun loadMoreResults() {
+        val token = nextContinuation ?: return
+        if (isLoadingMore || isSearching || lastQuery.isEmpty()) return
+        isLoadingMore = true
+
+        lifecycleScope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    ytService.searchPaginated(lastQuery, currentMode, continuation = token, targetMinResults = 25)
+                }
+                val existingIds = currentResults.mapTo(HashSet()) { it.id }
+                val uniqueNew = page.results.filter { existingIds.add(it.id) }
+                nextContinuation = page.continuation
+                if (uniqueNew.isNotEmpty()) {
+                    val combined = currentResults + uniqueNew
+                    currentResults = combined
+                    adapter.appendResults(combined, uniqueNew.size)
+                }
+            } catch (_: Exception) {
+            } finally {
+                isLoadingMore = false
             }
         }
     }

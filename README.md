@@ -20,6 +20,14 @@
 
 ---
 
+## 🚀 Novedades en v1.0.4: Búsquedas Paginadas de Catálogo Completo, Carpeta Pública y 6 Estilos de Barras
+
+- **Búsquedas Amplias y Paginación Infinita**: Ahora al buscar un artista (ej. *Iron Maiden*), mUzVidX carga automáticamente múltiples páginas del catálogo (~60+ pistas iniciales) y continúa cargando toda su discografía conforme te desplazas hacia abajo en Canciones, Videos y Modo Libre.
+- **Carpeta de Descargas Pública y Visible (`Music/mUzVidX` y `Movies/mUzVidX`)**: Los audios MP3/M4A y videos MP4 descargados se publican directamente en el almacenamiento de medios público (`Música/mUzVidX` y `Películas/mUzVidX`) para verlos y compartirlos desde cualquier gestor de archivos, galería o app, además de un botón **Compartir** directo en cada descarga.
+- **5 Nuevos Paquetes de Colores para Barras Visuales**: Ahora puedes cambiar en vivo entre **6 estilos visuales** (*Estudio*, *Cyberpunk*, *Fuego Solar*, *Aurora Boreal*, *Matrix* y *Synthwave*) tanto en el Reproductor en Línea como en el Reproductor Local.
+
+---
+
 ## 🎧 Novedades en v1.0.3: Reproductor Local Dedicado (M4A / MP3 / MP4)
 
 mUzVidX v1.0.3 separa la experiencia de reproducción en línea de la reproducción local, incorporando un **Reproductor Local Exclusivo** para la pestaña de **Descargas** (`LocalPlayerActivity`):

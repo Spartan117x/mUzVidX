@@ -51,6 +51,7 @@ class PlayerActivity : AppCompatActivity() {
     private var isControlsVisible = true
     private var isEqualizerVisible = false
     private var isVisualizerActive = true
+    private var visualizerStyleIndex = 0
     private var isLandscape = false
     private val scope = CoroutineScope(Dispatchers.Main)
 
@@ -62,6 +63,8 @@ class PlayerActivity : AppCompatActivity() {
 
         val prefs = getSharedPreferences("muzvidx_prefs", Context.MODE_PRIVATE)
         isVisualizerActive = prefs.getBoolean("visualizer_active", true)
+        visualizerStyleIndex = prefs.getInt("visualizer_style", 0)
+        applyVisualizerStyle(visualizerStyleIndex, showToast = false)
 
         PlaybackManager.init(this)
         binding.playerView.player = PlaybackManager.player
@@ -84,6 +87,12 @@ class PlayerActivity : AppCompatActivity() {
         // Toggle Barras de Audio Visuales (Graves / Medios / Agudos)
         binding.btnVisualizer.setOnClickListener {
             toggleVisualizer()
+        }
+
+        // Cambiar estilo / paleta de colores de las barras visuales (6 paquetes)
+        binding.btnVisualizerStyle.setOnClickListener {
+            val next = (visualizerStyleIndex + 1) % com.muzvidx.app.ui.views.AudioVisualizerView.STYLE_NAMES.size
+            applyVisualizerStyle(next, showToast = true)
         }
 
         // Switch entre Modo AUDIO y Modo VIDEO en vivo
@@ -242,6 +251,19 @@ class PlayerActivity : AppCompatActivity() {
                     view.animate().scaleX(1.0f).scaleY(1.0f).setDuration(120).start()
                 }
             }
+        }
+    }
+
+    private fun applyVisualizerStyle(styleIdx: Int, showToast: Boolean) {
+        val names = com.muzvidx.app.ui.views.AudioVisualizerView.STYLE_NAMES
+        visualizerStyleIndex = ((styleIdx % names.size) + names.size) % names.size
+        binding.visualizerView.applyColorStyle(visualizerStyleIndex)
+        val styleName = names[visualizerStyleIndex]
+        binding.btnVisualizerStyle.text = "🎨 $styleName"
+        getSharedPreferences("muzvidx_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("visualizer_style", visualizerStyleIndex).apply()
+        if (showToast) {
+            Toast.makeText(this, "Barras Visuales: $styleName", Toast.LENGTH_SHORT).show()
         }
     }
 

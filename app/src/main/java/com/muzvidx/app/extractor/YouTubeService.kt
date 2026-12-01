@@ -35,6 +35,11 @@ data class HlsStreamsInfo(
     val videoPlaylistsByQuality: Map<String, String>
 )
 
+data class SearchPage(
+    val results: List<SearchResult>,
+    val continuation: String?
+)
+
 class YouTubeService {
 
     companion object {
@@ -100,41 +105,173 @@ class YouTubeService {
         }
     }
 
-    suspend fun search(query: String, mode: SearchMode, limit: Int = 30): List<SearchResult> =
+    suspend fun search(query: String, mode: SearchMode, limit: Int = 60): List<SearchResult> =
+        searchPaginated(query, mode, continuation = null, targetMinResults = limit).results
+
+    /**
+     * Búsqueda paginada en catálogo completo: obtiene múltiples páginas automáticamente
+     * en la búsqueda inicial (~60+ resultados) y entrega token de continuación para seguir
+     * cargando toda la discografía del artista al hacer scroll.
+     */
+    suspend fun searchPaginated(
+        query: String,
+        mode: SearchMode,
+        continuation: String? = null,
+        targetMinResults: Int = 60
+    ): SearchPage =
         withContext(Dispatchers.IO) {
-            val results = mutableListOf<SearchResult>()
             try {
                 when (mode) {
-                    SearchMode.LIBRARY -> {
-                        // Canciones oficiales de catálogo (YouTube Music)
-                        results.addAll(searchYouTubeMusic(query, isVideoFilter = false, limit))
-                    }
-                    SearchMode.VIDEOS -> {
-                        // Videos musicales oficiales (Videoclips de YouTube Music)
-                        results.addAll(searchYouTubeMusic(query, isVideoFilter = true, limit))
-                    }
-                    SearchMode.FREE -> {
-                        // Búsqueda general en YouTube Web (Modo Libre)
-                        results.addAll(searchYouTubeWeb(query, limit))
-                    }
+                    SearchMode.LIBRARY -> searchYouTubeMusicPaginated(query, isVideoFilter = false, continuation, targetMinResults)
+                    SearchMode.VIDEOS -> searchYouTubeMusicPaginated(query, isVideoFilter = true, continuation, targetMinResults)
+                    SearchMode.FREE -> searchYouTubeWebPaginated(query, continuation, targetMinResults)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Search failed for mode $mode", e)
+                SearchPage(emptyList(), null)
             }
-            results
         }
 
-    /**
-     * Búsqueda en YouTube Music
-     * isVideoFilter = false -> Filtro de Canciones (Audio HQ + Carátula HD)
-     * isVideoFilter = true  -> Filtro de Videoclips Oficiales en movimiento
-     */
-    private fun searchYouTubeMusic(query: String, isVideoFilter: Boolean, limit: Int): List<SearchResult> {
-        val filterParam = if (isVideoFilter) PARAMS_MUSIC_VIDEOS else PARAMS_MUSIC_SONGS
+    private fun extractMusicContinuation(container: JsonObject?): String? {
+        val conts = container?.getAsJsonArray("continuations") ?: return null
+        for (c in conts) {
+            val token = c.asJsonObject.getAsJsonObject("nextContinuationData")?.get("continuation")?.asString
+            if (!token.isNullOrEmpty()) return token
+        }
+        return null
+    }
+
+    private fun searchYouTubeMusicPaginated(
+        query: String,
+        isVideoFilter: Boolean,
+        continuation: String?,
+        targetMinResults: Int
+    ): SearchPage {
+        val results = mutableListOf<SearchResult>()
+        val seenIds = mutableSetOf<String>()
+        var nextCont: String? = null
+
+        if (continuation == null) {
+            val filterParam = if (isVideoFilter) PARAMS_MUSIC_VIDEOS else PARAMS_MUSIC_SONGS
+            val payload = """
+                {
+                    "query": "${jsonEscape(query)}",
+                    "params": "$filterParam",
+                    "context": {
+                        "client": {
+                            "clientName": "WEB_REMIX",
+                            "clientVersion": "1.20240101.01.00",
+                            "hl": "es",
+                            "gl": "US"
+                        }
+                    }
+                }
+            """.trimIndent()
+
+            val json = post(MUSIC_SEARCH_URL, payload, USER_AGENT_WEB) ?: return SearchPage(emptyList(), null)
+
+            try {
+                val tabs = json.getAsJsonObject("contents")
+                    ?.getAsJsonObject("tabbedSearchResultsRenderer")
+                    ?.getAsJsonArray("tabs") ?: return SearchPage(emptyList(), null)
+
+                if (tabs.size() == 0) return SearchPage(emptyList(), null)
+
+                val sections = tabs.get(0).asJsonObject
+                    .getAsJsonObject("tabRenderer")
+                    ?.getAsJsonObject("content")
+                    ?.getAsJsonObject("sectionListRenderer")
+                    ?.getAsJsonArray("contents") ?: return SearchPage(emptyList(), null)
+
+                for (secElement in sections) {
+                    val sec = secElement.asJsonObject
+
+                    val shelf = sec.getAsJsonObject("musicShelfRenderer")
+                    if (shelf != null) {
+                        val items = shelf.getAsJsonArray("contents")
+                        if (items != null) {
+                            parseMusicShelfItems(items, isVideoFilter, results, seenIds)
+                        }
+                        if (nextCont == null) {
+                            nextCont = extractMusicContinuation(shelf)
+                        }
+                    }
+
+                    if (!isVideoFilter) {
+                        val card = sec.getAsJsonObject("musicCardShelfRenderer")
+                        if (card != null) {
+                            val titleRuns = card.getAsJsonObject("title")?.getAsJsonArray("runs")
+                            val title = runsToText(titleRuns)
+                            val subtitleRuns = card.getAsJsonObject("subtitle")?.getAsJsonArray("runs")
+                            val subtitle = runsToText(subtitleRuns)
+                            var videoId = ""
+
+                            if (titleRuns != null && titleRuns.size() > 0) {
+                                videoId = titleRuns.get(0).asJsonObject
+                                    .getAsJsonObject("navigationEndpoint")
+                                    ?.getAsJsonObject("watchEndpoint")
+                                    ?.get("videoId")?.asString ?: ""
+                            }
+
+                            val thumb = extractThumb(
+                                card.getAsJsonObject("thumbnail")
+                                    ?.getAsJsonObject("musicThumbnailRenderer")
+                                    ?.getAsJsonObject("thumbnail")
+                                    ?.getAsJsonArray("thumbnails"),
+                                videoId
+                            )
+
+                            if (videoId.isNotEmpty() && title.isNotEmpty() && seenIds.add(videoId)) {
+                                results.add(
+                                    0,
+                                    SearchResult(
+                                        id = "yt_$videoId",
+                                        title = title,
+                                        artist = subtitle.ifEmpty { "Canal Oficial" },
+                                        source = Source.YOUTUBE,
+                                        type = ResultType.TRACK,
+                                        durationSec = 0,
+                                        thumbUrl = thumb,
+                                        audioUrl = "https://www.youtube.com/watch?v=$videoId",
+                                        videoUrl = "https://www.youtube.com/watch?v=$videoId",
+                                        isOfficial = true,
+                                        officialChannel = subtitle,
+                                        isCommunity = false
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error parsing YouTube Music results", e)
+            }
+
+            // Cargar páginas adicionales automáticamente hasta alcanzar targetMinResults (~60 canciones)
+            var extraPages = 0
+            while (nextCont != null && results.size < targetMinResults && extraPages < 3) {
+                val nextPage = fetchYouTubeMusicContinuation(nextCont!!, isVideoFilter, seenIds)
+                if (nextPage.results.isEmpty()) break
+                results.addAll(nextPage.results)
+                nextCont = nextPage.continuation
+                extraPages++
+            }
+        } else {
+            val nextPage = fetchYouTubeMusicContinuation(continuation, isVideoFilter, seenIds)
+            results.addAll(nextPage.results)
+            nextCont = nextPage.continuation
+        }
+
+        return SearchPage(results, nextCont)
+    }
+
+    private fun fetchYouTubeMusicContinuation(
+        token: String,
+        isVideoFilter: Boolean,
+        seenIds: MutableSet<String>
+    ): SearchPage {
         val payload = """
             {
-                "query": "${jsonEscape(query)}",
-                "params": "$filterParam",
                 "context": {
                     "client": {
                         "clientName": "WEB_REMIX",
@@ -145,329 +282,327 @@ class YouTubeService {
                 }
             }
         """.trimIndent()
+        val encodedToken = java.net.URLEncoder.encode(token, "UTF-8")
+        val url = "$MUSIC_SEARCH_URL?continuation=$encodedToken&type=next"
+        val json = post(url, payload, USER_AGENT_WEB) ?: return SearchPage(emptyList(), null)
 
-        val json = post(MUSIC_SEARCH_URL, payload, USER_AGENT_WEB) ?: return emptyList()
         val results = mutableListOf<SearchResult>()
-
+        var nextCont: String? = null
         try {
-            val tabs = json.getAsJsonObject("contents")
-                ?.getAsJsonObject("tabbedSearchResultsRenderer")
-                ?.getAsJsonArray("tabs") ?: return emptyList()
-
-            if (tabs.size() == 0) return emptyList()
-
-            val sections = tabs.get(0).asJsonObject
-                .getAsJsonObject("tabRenderer")
-                ?.getAsJsonObject("content")
-                ?.getAsJsonObject("sectionListRenderer")
-                ?.getAsJsonArray("contents") ?: return emptyList()
-
-            for (secElement in sections) {
-                val sec = secElement.asJsonObject
-
-                // 1. Estante principal de canciones o videos filtrados (musicShelfRenderer)
-                val shelf = sec.getAsJsonObject("musicShelfRenderer")
-                if (shelf != null) {
-                    val items = shelf.getAsJsonArray("contents") ?: continue
-                    for (itemElement in items) {
-                        val item = itemElement.asJsonObject.getAsJsonObject("musicResponsiveListItemRenderer")
-                            ?: continue
-
-                        val cols = item.getAsJsonArray("flexColumns") ?: continue
-                        if (cols.size() == 0) continue
-
-                        val titleRuns = cols.get(0).asJsonObject
-                            .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
-                            ?.getAsJsonObject("text")
-                            ?.getAsJsonArray("runs")
-                        val title = runsToText(titleRuns)
-
-                        var artist = ""
-                        var durationSec = 0L
-
-                        if (cols.size() > 1) {
-                            val infoRuns = cols.get(1).asJsonObject
-                                .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
-                                ?.getAsJsonObject("text")
-                                ?.getAsJsonArray("runs")
-
-                            if (infoRuns != null && infoRuns.size() > 0) {
-                                for (r in infoRuns) {
-                                    val t = r.asJsonObject.get("text")?.asString?.trim() ?: ""
-                                    if (t.isEmpty() || t == "•" || t == "·" || t == "|") continue
-                                    if (t.contains(":") && t.length in 3..8) {
-                                        durationSec = parseDuration(t)
-                                        continue
-                                    }
-                                    val lower = t.lowercase()
-                                    if (lower == "canción" || lower == "song" || lower == "video" ||
-                                        lower == "pista" || lower == "track" || lower == "álbum" || lower == "album" ||
-                                        lower.contains("visualizaciones") || lower.contains("views") ||
-                                        lower.contains("reproducciones")) {
-                                        continue
-                                    }
-                                    if (artist.isEmpty()) {
-                                        artist = t
-                                    }
-                                }
-                            }
-                        }
-
-                        // Determinar con precisión si es un videoclip oficial de canal verificado
-                        val isItemOfficial = if (!isVideoFilter) {
-                            true // Catálogo de canciones de YouTube Music son Art Tracks oficiales de estudio
-                        } else {
-                            var mvt = ""
-                            try {
-                                if (titleRuns != null) {
-                                    for (r in titleRuns) {
-                                        val type = r.asJsonObject.getAsJsonObject("navigationEndpoint")
-                                            ?.getAsJsonObject("watchEndpoint")
-                                            ?.getAsJsonObject("watchEndpointMusicSupportedConfigs")
-                                            ?.getAsJsonObject("watchEndpointMusicConfig")
-                                            ?.get("musicVideoType")?.asString ?: ""
-                                        if (type.isNotEmpty()) {
-                                            mvt = type
-                                            break
-                                        }
-                                    }
-                                }
-                            } catch (_: Exception) {}
-
-                            if (mvt.isEmpty()) {
-                                try {
-                                    mvt = item.getAsJsonObject("overlay")
-                                        ?.getAsJsonObject("musicItemThumbnailOverlayRenderer")
-                                        ?.getAsJsonObject("content")
-                                        ?.getAsJsonObject("musicPlayButtonRenderer")
-                                        ?.getAsJsonObject("playNavigationEndpoint")
-                                        ?.getAsJsonObject("watchEndpoint")
-                                        ?.getAsJsonObject("watchEndpointMusicSupportedConfigs")
-                                        ?.getAsJsonObject("watchEndpointMusicConfig")
-                                        ?.get("musicVideoType")?.asString ?: ""
-                                } catch (_: Exception) {}
-                            }
-
-                            var pageType = ""
-                            if (cols.size() > 1) {
-                                val infoRuns = cols.get(1).asJsonObject
-                                    .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
-                                    ?.getAsJsonObject("text")
-                                    ?.getAsJsonArray("runs")
-                                if (infoRuns != null) {
-                                    for (r in infoRuns) {
-                                        val pt = r.asJsonObject
-                                            .getAsJsonObject("navigationEndpoint")
-                                            ?.getAsJsonObject("browseEndpoint")
-                                            ?.getAsJsonObject("browseEndpointContextSupportedConfigs")
-                                            ?.getAsJsonObject("browseEndpointContextMusicConfig")
-                                            ?.get("pageType")?.asString ?: ""
-                                        if (pt.isNotEmpty()) {
-                                            pageType = pt
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-
-                            val isOmv = mvt.contains("OMV", ignoreCase = true) || mvt.contains("OFFICIAL", ignoreCase = true)
-                            val isArtist = pageType.contains("ARTIST", ignoreCase = true)
-                            val isUgc = mvt.contains("UGC", ignoreCase = true) || pageType.contains("USER_CHANNEL", ignoreCase = true)
-
-                            (isOmv || isArtist) && !isUgc
-                        }
-
-                        if (artist.isEmpty()) {
-                            artist = if (isItemOfficial) "Canal Oficial" else "YouTube"
-                        }
-
-                        var videoId = item.getAsJsonObject("playlistItemData")
-                            ?.get("videoId")?.asString ?: ""
-
-                        if (videoId.isEmpty()) {
-                            videoId = item.getAsJsonObject("overlay")
-                                ?.getAsJsonObject("musicItemThumbnailOverlayRenderer")
-                                ?.getAsJsonObject("content")
-                                ?.getAsJsonObject("musicPlayButtonRenderer")
-                                ?.getAsJsonObject("playNavigationEndpoint")
-                                ?.getAsJsonObject("watchEndpoint")
-                                ?.get("videoId")?.asString ?: ""
-                        }
-
-                        val thumb = extractThumb(
-                            item.getAsJsonObject("thumbnail")
-                                ?.getAsJsonObject("musicThumbnailRenderer")
-                                ?.getAsJsonObject("thumbnail")
-                                ?.getAsJsonArray("thumbnails"),
-                            videoId
-                        )
-
-                        if (videoId.isNotEmpty() && title.isNotEmpty()) {
-                            results.add(
-                                SearchResult(
-                                    id = "yt_$videoId",
-                                    title = title,
-                                    artist = artist,
-                                    source = Source.YOUTUBE,
-                                    type = if (isVideoFilter) ResultType.VIDEO else ResultType.TRACK,
-                                    durationSec = durationSec,
-                                    thumbUrl = thumb,
-                                    audioUrl = "https://www.youtube.com/watch?v=$videoId",
-                                    videoUrl = "https://www.youtube.com/watch?v=$videoId",
-                                    isOfficial = isItemOfficial,
-                                    officialChannel = artist,
-                                    isCommunity = !isItemOfficial
-                                )
-                            )
-                        }
-                        if (results.size >= limit) break
-                    }
+            val shelfCont = json.getAsJsonObject("continuationContents")
+                ?.getAsJsonObject("musicShelfContinuation")
+            if (shelfCont != null) {
+                val items = shelfCont.getAsJsonArray("contents")
+                if (items != null) {
+                    parseMusicShelfItems(items, isVideoFilter, results, seenIds)
                 }
-
-                // 2. Tarjeta principal (musicCardShelfRenderer) - solo en modo canciones
-                if (!isVideoFilter) {
-                    val card = sec.getAsJsonObject("musicCardShelfRenderer")
-                    if (card != null) {
-                        val titleRuns = card.getAsJsonObject("title")?.getAsJsonArray("runs")
-                        val title = runsToText(titleRuns)
-                        val subtitleRuns = card.getAsJsonObject("subtitle")?.getAsJsonArray("runs")
-                        val subtitle = runsToText(subtitleRuns)
-                        var videoId = ""
-
-                        if (titleRuns != null && titleRuns.size() > 0) {
-                            videoId = titleRuns.get(0).asJsonObject
-                                .getAsJsonObject("navigationEndpoint")
-                                ?.getAsJsonObject("watchEndpoint")
-                                ?.get("videoId")?.asString ?: ""
-                        }
-
-                        val thumb = extractThumb(
-                            card.getAsJsonObject("thumbnail")
-                                ?.getAsJsonObject("musicThumbnailRenderer")
-                                ?.getAsJsonObject("thumbnail")
-                                ?.getAsJsonArray("thumbnails"),
-                            videoId
-                        )
-
-                        if (videoId.isNotEmpty() && title.isNotEmpty()) {
-                            results.add(
-                                0,
-                                SearchResult(
-                                    id = "yt_$videoId",
-                                    title = title,
-                                    artist = subtitle.ifEmpty { "Canal Oficial" },
-                                    source = Source.YOUTUBE,
-                                    type = ResultType.TRACK,
-                                    durationSec = 0,
-                                    thumbUrl = thumb,
-                                    audioUrl = "https://www.youtube.com/watch?v=$videoId",
-                                    videoUrl = "https://www.youtube.com/watch?v=$videoId",
-                                    isOfficial = true,
-                                    officialChannel = subtitle,
-                                    isCommunity = false
-                                )
-                            )
-                        }
-                    }
-                }
-                if (results.size >= limit) break
+                nextCont = extractMusicContinuation(shelfCont)
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Error parsing YouTube Music results", e)
+            Log.w(TAG, "Error parsing YouTube Music continuation: ${e.message}")
         }
-
-        return results
+        return SearchPage(results, nextCont)
     }
 
-    /**
-     * Búsqueda en YouTube Web Normal (Modo Libre)
-     */
-    fun searchYouTubeWeb(query: String, limit: Int = 30): List<SearchResult> {
-        val payload = """
-            {
-                "query": "${jsonEscape(query)}",
-                "context": {
-                    "client": {
-                        "clientName": "WEB",
-                        "clientVersion": "2.20240101.01.00",
-                        "hl": "es",
-                        "gl": "US"
+    private fun parseMusicShelfItems(
+        items: JsonArray,
+        isVideoFilter: Boolean,
+        results: MutableList<SearchResult>,
+        seenIds: MutableSet<String>
+    ) {
+        for (itemElement in items) {
+            val item = itemElement.asJsonObject.getAsJsonObject("musicResponsiveListItemRenderer")
+                ?: continue
+
+            val cols = item.getAsJsonArray("flexColumns") ?: continue
+            if (cols.size() == 0) continue
+
+            val titleRuns = cols.get(0).asJsonObject
+                .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
+                ?.getAsJsonObject("text")
+                ?.getAsJsonArray("runs")
+            val title = runsToText(titleRuns)
+
+            var artist = ""
+            var durationSec = 0L
+
+            if (cols.size() > 1) {
+                val infoRuns = cols.get(1).asJsonObject
+                    .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
+                    ?.getAsJsonObject("text")
+                    ?.getAsJsonArray("runs")
+
+                if (infoRuns != null && infoRuns.size() > 0) {
+                    for (r in infoRuns) {
+                        val t = r.asJsonObject.get("text")?.asString?.trim() ?: ""
+                        if (t.isEmpty() || t == "•" || t == "·" || t == "|") continue
+                        if (t.contains(":") && t.length in 3..8) {
+                            durationSec = parseDuration(t)
+                            continue
+                        }
+                        val lower = t.lowercase()
+                        if (lower == "canción" || lower == "song" || lower == "video" ||
+                            lower == "pista" || lower == "track" || lower == "álbum" || lower == "album" ||
+                            lower.contains("visualizaciones") || lower.contains("views") ||
+                            lower.contains("reproducciones")) {
+                            continue
+                        }
+                        if (artist.isEmpty()) {
+                            artist = t
+                        }
                     }
                 }
             }
-        """.trimIndent()
 
-        val json = post(WEB_SEARCH_URL, payload, USER_AGENT_WEB) ?: return emptyList()
-        val results = mutableListOf<SearchResult>()
-
-        try {
-            val sections = json.getAsJsonObject("contents")
-                ?.getAsJsonObject("twoColumnSearchResultsRenderer")
-                ?.getAsJsonObject("primaryContents")
-                ?.getAsJsonObject("sectionListRenderer")
-                ?.getAsJsonArray("contents") ?: return emptyList()
-
-            for (secElement in sections) {
-                val itemSec = secElement.asJsonObject.getAsJsonObject("itemSectionRenderer") ?: continue
-                val items = itemSec.getAsJsonArray("contents") ?: continue
-
-                for (itemElement in items) {
-                    val vr = itemElement.asJsonObject.getAsJsonObject("videoRenderer") ?: continue
-                    val videoId = vr.get("videoId")?.asString ?: continue
-
-                    val title = runsToText(vr.getAsJsonObject("title")?.getAsJsonArray("runs"))
-                    val channel = runsToText(vr.getAsJsonObject("ownerText")?.getAsJsonArray("runs"))
-                    val durText = vr.getAsJsonObject("lengthText")?.get("simpleText")?.asString ?: "0:00"
-                    val durationSec = parseDuration(durText)
-
-                    val thumb = extractThumb(
-                        vr.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails"),
-                        videoId
-                    )
-
-                    var isVerified = false
-                    val badges = vr.getAsJsonArray("ownerBadges")
-                    if (badges != null) {
-                        for (b in badges) {
-                            val mb = b.asJsonObject.getAsJsonObject("metadataBadgeRenderer") ?: continue
-                            val style = mb.get("style")?.asString ?: ""
-                            val iconType = mb.getAsJsonObject("icon")?.get("iconType")?.asString ?: ""
-                            if (style.contains("VERIFIED", ignoreCase = true) ||
-                                iconType.contains("OFFICIAL", ignoreCase = true) ||
-                                iconType.contains("VERIFIED", ignoreCase = true)
-                            ) {
-                                isVerified = true
+            val isItemOfficial = if (!isVideoFilter) {
+                true
+            } else {
+                var mvt = ""
+                try {
+                    if (titleRuns != null) {
+                        for (r in titleRuns) {
+                            val type = r.asJsonObject.getAsJsonObject("navigationEndpoint")
+                                ?.getAsJsonObject("watchEndpoint")
+                                ?.getAsJsonObject("watchEndpointMusicSupportedConfigs")
+                                ?.getAsJsonObject("watchEndpointMusicConfig")
+                                ?.get("musicVideoType")?.asString ?: ""
+                            if (type.isNotEmpty()) {
+                                mvt = type
                                 break
                             }
                         }
                     }
+                } catch (_: Exception) {}
 
-                    results.add(
-                        SearchResult(
-                            id = "yt_$videoId",
-                            title = title,
-                            artist = channel.ifEmpty { "YouTube" },
-                            source = Source.YOUTUBE,
-                            type = ResultType.VIDEO,
-                            durationSec = durationSec,
-                            thumbUrl = thumb,
-                            audioUrl = "https://www.youtube.com/watch?v=$videoId",
-                            videoUrl = "https://www.youtube.com/watch?v=$videoId",
-                            isOfficial = isVerified,
-                            officialChannel = channel,
-                            isCommunity = !isVerified
-                        )
-                    )
-
-                    if (results.size >= limit) break
+                if (mvt.isEmpty()) {
+                    try {
+                        mvt = item.getAsJsonObject("overlay")
+                            ?.getAsJsonObject("musicItemThumbnailOverlayRenderer")
+                            ?.getAsJsonObject("content")
+                            ?.getAsJsonObject("musicPlayButtonRenderer")
+                            ?.getAsJsonObject("playNavigationEndpoint")
+                            ?.getAsJsonObject("watchEndpoint")
+                            ?.getAsJsonObject("watchEndpointMusicSupportedConfigs")
+                            ?.getAsJsonObject("watchEndpointMusicConfig")
+                            ?.get("musicVideoType")?.asString ?: ""
+                    } catch (_: Exception) {}
                 }
-                if (results.size >= limit) break
+
+                var pageType = ""
+                if (cols.size() > 1) {
+                    val infoRuns = cols.get(1).asJsonObject
+                        .getAsJsonObject("musicResponsiveListItemFlexColumnRenderer")
+                        ?.getAsJsonObject("text")
+                        ?.getAsJsonArray("runs")
+                    if (infoRuns != null) {
+                        for (r in infoRuns) {
+                            val pt = r.asJsonObject
+                                .getAsJsonObject("navigationEndpoint")
+                                ?.getAsJsonObject("browseEndpoint")
+                                ?.getAsJsonObject("browseEndpointContextSupportedConfigs")
+                                ?.getAsJsonObject("browseEndpointContextMusicConfig")
+                                ?.get("pageType")?.asString ?: ""
+                            if (pt.isNotEmpty()) {
+                                pageType = pt
+                                break
+                            }
+                        }
+                    }
+                }
+
+                val isOmv = mvt.contains("OMV", ignoreCase = true) || mvt.contains("OFFICIAL", ignoreCase = true)
+                val isArtist = pageType.contains("ARTIST", ignoreCase = true)
+                val isUgc = mvt.contains("UGC", ignoreCase = true) || pageType.contains("USER_CHANNEL", ignoreCase = true)
+
+                (isOmv || isArtist) && !isUgc
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error parsing YouTube Web results", e)
+
+            if (artist.isEmpty()) {
+                artist = if (isItemOfficial) "Canal Oficial" else "YouTube"
+            }
+
+            var videoId = item.getAsJsonObject("playlistItemData")
+                ?.get("videoId")?.asString ?: ""
+
+            if (videoId.isEmpty()) {
+                videoId = item.getAsJsonObject("overlay")
+                    ?.getAsJsonObject("musicItemThumbnailOverlayRenderer")
+                    ?.getAsJsonObject("content")
+                    ?.getAsJsonObject("musicPlayButtonRenderer")
+                    ?.getAsJsonObject("playNavigationEndpoint")
+                    ?.getAsJsonObject("watchEndpoint")
+                    ?.get("videoId")?.asString ?: ""
+            }
+
+            val thumb = extractThumb(
+                item.getAsJsonObject("thumbnail")
+                    ?.getAsJsonObject("musicThumbnailRenderer")
+                    ?.getAsJsonObject("thumbnail")
+                    ?.getAsJsonArray("thumbnails"),
+                videoId
+            )
+
+            if (videoId.isNotEmpty() && title.isNotEmpty() && seenIds.add(videoId)) {
+                results.add(
+                    SearchResult(
+                        id = "yt_$videoId",
+                        title = title,
+                        artist = artist,
+                        source = Source.YOUTUBE,
+                        type = if (isVideoFilter) ResultType.VIDEO else ResultType.TRACK,
+                        durationSec = durationSec,
+                        thumbUrl = thumb,
+                        audioUrl = "https://www.youtube.com/watch?v=$videoId",
+                        videoUrl = "https://www.youtube.com/watch?v=$videoId",
+                        isOfficial = isItemOfficial,
+                        officialChannel = artist,
+                        isCommunity = !isItemOfficial
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Búsqueda en YouTube Web Normal (Modo Libre) con paginación
+     */
+    fun searchYouTubeWeb(query: String, limit: Int = 60): List<SearchResult> =
+        searchYouTubeWebPaginated(query, continuation = null, targetMinResults = limit).results
+
+    fun searchYouTubeWebPaginated(
+        query: String,
+        continuation: String? = null,
+        targetMinResults: Int = 60
+    ): SearchPage {
+        val results = mutableListOf<SearchResult>()
+        val seenIds = mutableSetOf<String>()
+        var nextCont = continuation
+        var pages = 0
+        val maxPages = if (continuation == null) 3 else 1
+
+        while ((pages == 0 || (nextCont != null && results.size < targetMinResults)) && pages < maxPages) {
+            val payload = if (nextCont == null) {
+                """
+                {
+                    "query": "${jsonEscape(query)}",
+                    "context": {
+                        "client": {
+                            "clientName": "WEB",
+                            "clientVersion": "2.20240101.01.00",
+                            "hl": "es",
+                            "gl": "US"
+                        }
+                    }
+                }
+                """.trimIndent()
+            } else {
+                """
+                {
+                    "continuation": "${jsonEscape(nextCont!!)}",
+                    "context": {
+                        "client": {
+                            "clientName": "WEB",
+                            "clientVersion": "2.20240101.01.00",
+                            "hl": "es",
+                            "gl": "US"
+                        }
+                    }
+                }
+                """.trimIndent()
+            }
+
+            val json = post(WEB_SEARCH_URL, payload, USER_AGENT_WEB) ?: break
+            var foundToken: String? = null
+
+            try {
+                val sections = if (nextCont == null) {
+                    json.getAsJsonObject("contents")
+                        ?.getAsJsonObject("twoColumnSearchResultsRenderer")
+                        ?.getAsJsonObject("primaryContents")
+                        ?.getAsJsonObject("sectionListRenderer")
+                        ?.getAsJsonArray("contents")
+                } else {
+                    json.getAsJsonArray("onResponseReceivedCommands")
+                        ?.get(0)?.asJsonObject
+                        ?.getAsJsonObject("appendContinuationItemsAction")
+                        ?.getAsJsonArray("continuationItems")
+                } ?: break
+
+                for (secElement in sections) {
+                    val secObj = secElement.asJsonObject
+                    val contRenderer = secObj.getAsJsonObject("continuationItemRenderer")
+                    if (contRenderer != null) {
+                        val t = contRenderer.getAsJsonObject("continuationEndpoint")
+                            ?.getAsJsonObject("continuationCommand")
+                            ?.get("token")?.asString
+                        if (!t.isNullOrEmpty()) foundToken = t
+                        continue
+                    }
+
+                    val itemSec = secObj.getAsJsonObject("itemSectionRenderer") ?: continue
+                    val items = itemSec.getAsJsonArray("contents") ?: continue
+
+                    for (itemElement in items) {
+                        val vr = itemElement.asJsonObject.getAsJsonObject("videoRenderer") ?: continue
+                        val videoId = vr.get("videoId")?.asString ?: continue
+                        if (!seenIds.add(videoId)) continue
+
+                        val title = runsToText(vr.getAsJsonObject("title")?.getAsJsonArray("runs"))
+                        val channel = runsToText(vr.getAsJsonObject("ownerText")?.getAsJsonArray("runs"))
+                        val durText = vr.getAsJsonObject("lengthText")?.get("simpleText")?.asString ?: "0:00"
+                        val durationSec = parseDuration(durText)
+
+                        val thumb = extractThumb(
+                            vr.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails"),
+                            videoId
+                        )
+
+                        var isVerified = false
+                        val badges = vr.getAsJsonArray("ownerBadges")
+                        if (badges != null) {
+                            for (b in badges) {
+                                val mb = b.asJsonObject.getAsJsonObject("metadataBadgeRenderer") ?: continue
+                                val style = mb.get("style")?.asString ?: ""
+                                val iconType = mb.getAsJsonObject("icon")?.get("iconType")?.asString ?: ""
+                                if (style.contains("VERIFIED", ignoreCase = true) ||
+                                    iconType.contains("OFFICIAL", ignoreCase = true) ||
+                                    iconType.contains("VERIFIED", ignoreCase = true)
+                                ) {
+                                    isVerified = true
+                                    break
+                                }
+                            }
+                        }
+
+                        results.add(
+                            SearchResult(
+                                id = "yt_$videoId",
+                                title = title,
+                                artist = channel.ifEmpty { "YouTube" },
+                                source = Source.YOUTUBE,
+                                type = ResultType.VIDEO,
+                                durationSec = durationSec,
+                                thumbUrl = thumb,
+                                audioUrl = "https://www.youtube.com/watch?v=$videoId",
+                                videoUrl = "https://www.youtube.com/watch?v=$videoId",
+                                isOfficial = isVerified,
+                                officialChannel = channel,
+                                isCommunity = !isVerified
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error parsing YouTube Web results", e)
+                break
+            }
+
+            nextCont = foundToken
+            pages++
+            if (nextCont == null) break
         }
 
-        return results
+        return SearchPage(results, nextCont)
     }
 
     /**
@@ -486,7 +621,7 @@ class YouTubeService {
                 var bestScore = 0
 
                 // 1. Primero intentar en YouTube Music con filtro de videos oficiales (hasta 10 candidatos)
-                val musicVideoResults = searchYouTubeMusic("$cleanArtist $cleanTitle", isVideoFilter = true, limit = 10)
+                val musicVideoResults = searchYouTubeMusicPaginated("$cleanArtist $cleanTitle", isVideoFilter = true, continuation = null, targetMinResults = 10).results
                 for (candidate in musicVideoResults) {
                     val (score, reason) = scoreCandidate(candidate, cleanTitle, cleanArtist, durationSec)
                     Log.d(TAG, "YT Music candidate: '${candidate.title}' by '${candidate.officialChannel}' score=$score ($reason)")

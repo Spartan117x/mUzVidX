@@ -69,12 +69,14 @@ class DownloadsFragment : Fragment() {
         audioAdapter = DownloadsAdapter(
             onPlay = { entity -> playEntity(entity) },
             onDelete = { entity -> deleteEntity(db, entity) },
-            onConvert = { entity -> manualConvert(db, entity) }
+            onConvert = { entity -> manualConvert(db, entity) },
+            onShare = { entity -> shareEntity(entity) }
         )
         videoAdapter = DownloadsAdapter(
             onPlay = { entity -> playEntity(entity) },
             onDelete = { entity -> deleteEntity(db, entity) },
-            onConvert = {}
+            onConvert = {},
+            onShare = { entity -> shareEntity(entity) }
         )
 
         binding.rvAudio.layoutManager = LinearLayoutManager(ctx)
@@ -174,6 +176,37 @@ class DownloadsFragment : Fragment() {
             loadDownloads(db)
         }
         loadDownloads(db)
+    }
+
+    private fun shareEntity(entity: DownloadEntity) {
+        val ctx = context ?: return
+        val filePath = if (entity.type == "VIDEO") entity.originalPath else (entity.mp3Path ?: entity.originalPath)
+        val f = File(filePath)
+        if (!f.exists() || f.length() < 1000) {
+            Toast.makeText(ctx, "El archivo no está disponible para compartir", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                ctx,
+                "${ctx.packageName}.fileprovider",
+                f
+            )
+            val mime = when {
+                filePath.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
+                filePath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
+                else -> "audio/mp4"
+            }
+            val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                putExtra(android.content.Intent.EXTRA_SUBJECT, entity.title)
+                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(android.content.Intent.createChooser(shareIntent, "Compartir ${entity.title}"))
+        } catch (e: Exception) {
+            Toast.makeText(ctx, "No se pudo compartir: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun playEntity(entity: DownloadEntity) {
