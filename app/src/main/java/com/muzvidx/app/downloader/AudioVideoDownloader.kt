@@ -30,12 +30,8 @@ object AudioVideoDownloader {
         "com.google.ios.youtube/20.11.6 (iPhone10,4; U; CPU iOS 16_7_7 like Mac OS X)"
 
     private fun getBaseDir(context: Context, type: DownloadType): File {
-        val dirName = if (type == DownloadType.AUDIO) "mUzVidX_Audio" else "mUzVidX_Video"
-        val storageDir = context.getExternalFilesDir(
-            if (type == DownloadType.AUDIO) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
-        ) ?: File(context.filesDir, dirName)
-
-        val dir = File(storageDir, dirName)
+        val dirName = if (type == DownloadType.AUDIO) "tmp_audio" else "tmp_video"
+        val dir = File(context.cacheDir, dirName)
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
@@ -44,13 +40,14 @@ object AudioVideoDownloader {
     fun getVideoDir(context: Context): File = getBaseDir(context, DownloadType.VIDEO)
 
     private fun createSafeFileName(title: String, artist: String): String {
+        val cleanTitle = title.trim()
         val cleanArtist = artist.trim().replace(Regex("(?i)\\s*-\\s*topic|vevo"), "").trim()
         val combined = if (cleanArtist.isNotEmpty() && !cleanArtist.equals("Oficial", true) &&
-            !cleanArtist.equals("Video Oficial", true) && !title.startsWith(cleanArtist, ignoreCase = true)
+            !cleanArtist.equals("Video Oficial", true) && !cleanTitle.contains(cleanArtist, ignoreCase = true)
         ) {
-            "$cleanArtist - $title"
+            "$cleanTitle - $cleanArtist"
         } else {
-            title
+            cleanTitle
         }
         return combined.replace(Regex("[\\\\/:*?\"<>|]"), " ")
             .replace(Regex("\\s+"), " ")
@@ -76,7 +73,7 @@ object AudioVideoDownloader {
         val baseDir = getBaseDir(context, type)
         val ext = if (type == DownloadType.AUDIO) "m4a" else "mp4"
         val safeBase = createSafeFileName(title, cleanArtist)
-        val originalFile = File(baseDir, "${safeBase}_${id.take(6)}.$ext")
+        val originalFile = File(baseDir, "${safeBase}.$ext")
 
         var status = DownloadStatus.DOWNLOADING
         var progress = 0
@@ -191,7 +188,7 @@ object AudioVideoDownloader {
         val id = UUID.randomUUID().toString()
         val baseDir = getVideoDir(context)
         val safeBase = createSafeFileName(title, cleanArtist)
-        val finalFile = File(baseDir, "${safeBase}_${targetResolution}_${id.take(6)}.mp4")
+        val finalFile = File(baseDir, "${safeBase} [${targetResolution}].mp4")
 
         Log.i(TAG, "Iniciando descarga de video ($targetResolution): $title - $cleanArtist")
         val cleanId = YouTubeService.cleanVideoId(rawUrlOrId)
@@ -522,10 +519,11 @@ object AudioVideoDownloader {
     }
 
     /**
-     * Publica un archivo descargado (MP3, M4A o MP4) en las carpetas públicas visibles de medios:
-     * - Audio: Música/mUzVidX (Music/mUzVidX)
-     * - Video: Películas/mUzVidX (Movies/mUzVidX)
-     * Esto permite que cualquier gestor de archivos, galería o app de mensajería pueda verlo y compartirlo.
+     * Publica un archivo descargado (MP3, M4A o MP4) en las carpetas públicas visibles dentro de Descargas:
+     * - Audio: Download/mUzVidX Música
+     * - Video: Download/mUzVidX Videos
+     * Nunca depende de la columna obsoleta DATA de MediaStore: devuelve el path público si es legible
+     * o el URI content:// de MediaStore directamente, eliminando la copia privada temporal.
      */
     fun publishToPublicMediaFolder(
         context: Context,
@@ -534,23 +532,17 @@ object AudioVideoDownloader {
         mimeType: String
     ): String {
         if (!sourceFile.exists() || sourceFile.length() < 1000) return sourceFile.absolutePath
-        val subFolder = if (isVideo) "${Environment.DIRECTORY_MOVIES}/mUzVidX" else "${Environment.DIRECTORY_MUSIC}/mUzVidX"
+        val folderName = if (isVideo) "mUzVidX Videos" else "mUzVidX Música"
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$folderName"
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
-                val collection = if (isVideo) {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                }
+                val collection = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
                     put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, subFolder)
-                    if (!isVideo) {
-                        put(MediaStore.Audio.Media.IS_MUSIC, 1)
-                    }
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val uri = resolver.insert(collection, values)
@@ -565,30 +557,25 @@ object AudioVideoDownloader {
                     }
                     resolver.update(uri, doneValues, null, null)
 
-                    var publicPath: String? = null
-                    resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use { c ->
-                        if (c.moveToFirst()) {
-                            val idx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
-                            if (idx >= 0) publicPath = c.getString(idx)
-                        }
+                    // Eliminar la copia temporal/privada una vez publicada en Download/
+                    val expectedPublicFile = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                        "$folderName/${sourceFile.name}"
+                    )
+                    val resultRef = if (expectedPublicFile.exists() && expectedPublicFile.canRead() && expectedPublicFile.length() > 1000) {
+                        expectedPublicFile.absolutePath
+                    } else {
+                        uri.toString()
                     }
-
-                    if (!publicPath.isNullOrEmpty()) {
-                        val pubFile = File(publicPath!!)
-                        if (pubFile.exists() && pubFile.canRead() && pubFile.length() > 1000) {
-                            Log.i(TAG, "Publicado en directorio público visible: $publicPath")
-                            if (sourceFile.absolutePath != pubFile.absolutePath) {
-                                sourceFile.delete()
-                            }
-                            return pubFile.absolutePath
-                        }
+                    if (sourceFile.absolutePath != expectedPublicFile.absolutePath) {
+                        try { sourceFile.delete() } catch (_: Exception) {}
                     }
+                    Log.i(TAG, "Publicado en carpeta pública $relPath -> $resultRef")
+                    return resultRef
                 }
             } else {
-                val basePublic = Environment.getExternalStoragePublicDirectory(
-                    if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_MUSIC
-                )
-                val destDir = File(basePublic, "mUzVidX")
+                val baseDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val destDir = File(baseDownloads, folderName)
                 if (!destDir.exists()) destDir.mkdirs()
                 val destFile = File(destDir, sourceFile.name)
                 if (destDir.canWrite()) {
@@ -596,14 +583,14 @@ object AudioVideoDownloader {
                     if (destFile.exists() && destFile.length() > 1000) {
                         MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), arrayOf(mimeType), null)
                         if (sourceFile.absolutePath != destFile.absolutePath) {
-                            sourceFile.delete()
+                            try { sourceFile.delete() } catch (_: Exception) {}
                         }
                         return destFile.absolutePath
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.w(TAG, "No se pudo publicar en carpeta pública, manteniendo ruta interna: ${e.message}")
+            Log.w(TAG, "No se pudo publicar en $relPath: ${e.message}")
         }
 
         try {

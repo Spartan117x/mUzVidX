@@ -28,6 +28,7 @@ import com.bumptech.glide.Glide
 import com.bumptech.glide.load.engine.DiskCacheStrategy
 import com.google.android.material.button.MaterialButton
 import com.muzvidx.app.R
+import com.muzvidx.app.cast.CastManager
 import com.muzvidx.app.databinding.ActivityPlayerBinding
 import com.muzvidx.app.db.DownloadDatabase
 import com.muzvidx.app.db.FavoriteEntity
@@ -69,6 +70,22 @@ class PlayerActivity : AppCompatActivity() {
         PlaybackManager.init(this)
         binding.playerView.player = PlaybackManager.player
 
+        CastManager.init(this)
+        try {
+            com.google.android.gms.cast.framework.CastButtonFactory.setUpMediaRouteButton(
+                applicationContext,
+                binding.btnCast
+            )
+        } catch (_: Exception) {}
+
+        CastManager.onSessionStartedRequestCast = {
+            PlaybackManager.getCurrentTrack()?.let { track ->
+                val pos = PlaybackManager.getCurrentPositionMs()
+                PlaybackManager.pause()
+                CastManager.castTrack(this, track, pos)
+            }
+        }
+
         applyPressAnimations()
 
         binding.btnMinimize.setOnClickListener { finish() }
@@ -105,6 +122,10 @@ class PlayerActivity : AppCompatActivity() {
 
         // Botón Play / Pause
         binding.btnPlay.setOnClickListener {
+            if (CastManager.isCasting()) {
+                CastManager.togglePlayPause()
+                return@setOnClickListener
+            }
             if (PlaybackManager.isPlaying) {
                 PlaybackManager.pause()
                 binding.btnPlay.setImageResource(R.drawable.ic_play)
@@ -181,7 +202,11 @@ class PlayerActivity : AppCompatActivity() {
             override fun onProgressChanged(seekBar: SeekBar, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
                     isSeeking = true
-                    PlaybackManager.seekTo(progress.toLong())
+                    if (CastManager.isCasting()) {
+                        CastManager.seekTo(progress.toLong())
+                    } else {
+                        PlaybackManager.seekTo(progress.toLong())
+                    }
                 }
             }
             override fun onStartTrackingTouch(seekBar: SeekBar) { isSeeking = true }
@@ -200,10 +225,14 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        PlaybackManager.onTrackChangedListener = {
+        PlaybackManager.onTrackChangedListener = { track ->
             runOnUiThread {
                 updateUiForCurrentTrack()
                 checkFavoriteStatus()
+                if (track != null && CastManager.isCasting()) {
+                    PlaybackManager.pause()
+                    CastManager.castTrack(this@PlayerActivity, track, 0L)
+                }
             }
         }
 
@@ -852,9 +881,10 @@ class PlayerActivity : AppCompatActivity() {
     private fun startUiUpdater() {
         uiRunnable = object : Runnable {
             override fun run() {
-                val isPlaying = PlaybackManager.isPlaying
-                val pos = PlaybackManager.getCurrentPositionMs().toInt()
-                val dur = PlaybackManager.getDurationMs().toInt()
+                val casting = CastManager.isCasting()
+                val isPlaying = if (casting) CastManager.isRemotePlaying() else PlaybackManager.isPlaying
+                val pos = (if (casting) CastManager.getRemotePositionMs() else PlaybackManager.getCurrentPositionMs()).toInt()
+                val dur = (if (casting) CastManager.getRemoteDurationMs() else PlaybackManager.getDurationMs()).toInt()
 
                 if (dur > 0) {
                     binding.seekBar.max = dur
