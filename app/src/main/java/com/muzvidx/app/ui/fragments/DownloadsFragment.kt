@@ -211,60 +211,83 @@ class DownloadsFragment : Fragment() {
             entity.title
         }
 
-        val mime = when {
-            entity.type == "VIDEO" || filePath.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
+        val isVideo = entity.type == "VIDEO" || filePath.endsWith(".mp4", ignoreCase = true)
+        val mimeMedia = when {
+            isVideo -> "video/mp4"
             entity.mp3Path != null || filePath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
             else -> "audio/mp4"
         }
 
-        val options = arrayOf(
-            "Compartir archivo (WhatsApp, Telegram, etc.)",
-            "Transmitir en TV (Chromecast)"
-        )
+        val options = if (isVideo) {
+            arrayOf(
+                "Compartir Video (WhatsApp, Telegram, etc.)",
+                "Transmitir en TV (Chromecast)"
+            )
+        } else {
+            arrayOf(
+                "Compartir con título (WhatsApp / Documento)",
+                "Compartir como Audio (Telegram, Bluetooth, etc.)",
+                "Transmitir en TV (Chromecast)"
+            )
+        }
+
+        fun launchShare(mimeType: String) {
+            try {
+                val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                    type = mimeType
+                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_SUBJECT, displayTitle)
+                    putExtra(android.content.Intent.EXTRA_TITLE, displayTitle)
+                    putExtra(android.content.Intent.EXTRA_TEXT, displayTitle)
+                    clipData = android.content.ClipData.newUri(ctx.contentResolver, displayTitle, uri)
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(android.content.Intent.createChooser(shareIntent, "Compartir $displayTitle"))
+            } catch (e: Exception) {
+                Toast.makeText(ctx, "No se pudo compartir: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        fun launchCast() {
+            val castTrack = SearchResult(
+                id = entity.id,
+                title = entity.title,
+                artist = cleanArtist.ifEmpty { "mUzVidX" },
+                source = Source.YOUTUBE,
+                type = if (entity.type == "VIDEO") ResultType.VIDEO else ResultType.TRACK,
+                durationSec = 0,
+                thumbUrl = "",
+                audioUrl = filePath,
+                videoUrl = filePath,
+                isOfficial = false
+            )
+            com.muzvidx.app.cast.CastManager.init(ctx)
+            if (com.muzvidx.app.cast.CastManager.isCasting()) {
+                com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
+            } else {
+                com.muzvidx.app.cast.CastManager.onSessionStartedRequestCast = {
+                    com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
+                }
+                try {
+                    val dlg = androidx.mediarouter.app.MediaRouteChooserDialog(ctx)
+                    dlg.routeSelector = com.google.android.gms.cast.framework.CastContext.getSharedInstance(ctx).mergedSelector!!
+                    dlg.show()
+                } catch (e: Exception) {
+                    Toast.makeText(ctx, "No se encontraron dispositivos Chromecast disponibles", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
         com.google.android.material.dialog.MaterialAlertDialogBuilder(ctx)
             .setTitle(displayTitle)
             .setItems(options) { _, which ->
-                if (which == 0) {
-                    try {
-                        val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                            type = mime
-                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                            putExtra(android.content.Intent.EXTRA_SUBJECT, displayTitle)
-                            putExtra(android.content.Intent.EXTRA_TITLE, displayTitle)
-                            putExtra(android.content.Intent.EXTRA_TEXT, displayTitle)
-                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        startActivity(android.content.Intent.createChooser(shareIntent, "Compartir $displayTitle"))
-                    } catch (e: Exception) {
-                        Toast.makeText(ctx, "No se pudo compartir: ${e.message}", Toast.LENGTH_SHORT).show()
-                    }
+                if (isVideo) {
+                    if (which == 0) launchShare(mimeMedia) else launchCast()
                 } else {
-                    val castTrack = SearchResult(
-                        id = entity.id,
-                        title = entity.title,
-                        artist = cleanArtist.ifEmpty { "mUzVidX" },
-                        source = Source.YOUTUBE,
-                        type = if (entity.type == "VIDEO") ResultType.VIDEO else ResultType.TRACK,
-                        durationSec = 0,
-                        thumbUrl = "",
-                        audioUrl = filePath,
-                        videoUrl = filePath,
-                        isOfficial = false
-                    )
-                    com.muzvidx.app.cast.CastManager.init(ctx)
-                    if (com.muzvidx.app.cast.CastManager.isCasting()) {
-                        com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
-                    } else {
-                        com.muzvidx.app.cast.CastManager.onSessionStartedRequestCast = {
-                            com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
-                        }
-                        try {
-                            val dlg = androidx.mediarouter.app.MediaRouteChooserDialog(ctx)
-                            dlg.routeSelector = com.google.android.gms.cast.framework.CastContext.getSharedInstance(ctx).mergedSelector!!
-                            dlg.show()
-                        } catch (e: Exception) {
-                            Toast.makeText(ctx, "No se encontraron dispositivos Chromecast disponibles", Toast.LENGTH_SHORT).show()
-                        }
+                    when (which) {
+                        0 -> launchShare("application/octet-stream") // Evita que WhatsApp lo renombre a AUD-
+                        1 -> launchShare(mimeMedia)
+                        else -> launchCast()
                     }
                 }
             }
