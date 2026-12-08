@@ -212,11 +212,18 @@ class DownloadsFragment : Fragment() {
         }
 
         val isVideo = entity.type == "VIDEO" || filePath.endsWith(".mp4", ignoreCase = true)
+        val isMp3 = entity.mp3Path != null || filePath.endsWith(".mp3", ignoreCase = true)
         val mimeMedia = when {
             isVideo -> "video/mp4"
-            entity.mp3Path != null || filePath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
+            isMp3 -> "audio/mpeg"
             else -> "audio/mp4"
         }
+        val ext = when {
+            isVideo -> "mp4"
+            isMp3 -> "mp3"
+            else -> "m4a"
+        }
+        val cleanFileName = "${displayTitle.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim()}.$ext"
 
         val options = if (isVideo) {
             arrayOf(
@@ -231,15 +238,22 @@ class DownloadsFragment : Fragment() {
             )
         }
 
-        fun launchShare(mimeType: String) {
+        fun launchShare(mimeType: String, asDocument: Boolean = false) {
             try {
+                val shareUri = if (!filePath.startsWith("content://")) {
+                    val builder = uri.buildUpon().appendQueryParameter("name", cleanFileName)
+                    if (asDocument) builder.appendQueryParameter("doc", "1")
+                    builder.build()
+                } else {
+                    uri
+                }
                 val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
                     type = mimeType
-                    putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                    putExtra(android.content.Intent.EXTRA_STREAM, shareUri)
                     putExtra(android.content.Intent.EXTRA_SUBJECT, displayTitle)
                     putExtra(android.content.Intent.EXTRA_TITLE, displayTitle)
                     putExtra(android.content.Intent.EXTRA_TEXT, displayTitle)
-                    clipData = android.content.ClipData.newUri(ctx.contentResolver, displayTitle, uri)
+                    clipData = android.content.ClipData.newUri(ctx.contentResolver, cleanFileName, shareUri)
                     addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 startActivity(android.content.Intent.createChooser(shareIntent, "Compartir $displayTitle"))
@@ -285,8 +299,8 @@ class DownloadsFragment : Fragment() {
                     if (which == 0) launchShare(mimeMedia) else launchCast()
                 } else {
                     when (which) {
-                        0 -> launchShare("application/octet-stream") // Evita que WhatsApp lo renombre a AUD-
-                        1 -> launchShare(mimeMedia)
+                        0 -> launchShare("application/octet-stream", asDocument = true) // Evita que FileProvider y WhatsApp lo traten como AUD-
+                        1 -> launchShare(mimeMedia, asDocument = false)
                         else -> launchCast()
                     }
                 }
