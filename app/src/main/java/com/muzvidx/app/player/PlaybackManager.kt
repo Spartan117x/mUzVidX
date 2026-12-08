@@ -20,6 +20,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import com.muzvidx.app.extractor.VideoStreamsBundle
@@ -66,10 +67,68 @@ object PlaybackManager {
     var isVideoMode: Boolean = false // false = Audio (carátula), true = Video (reproductor MP4)
     var isLoadingTrack: Boolean = false
 
+    private const val STREAM_CACHE_TTL_MS = 45L * 60L * 1000L // 45 min (URLs de GoogleVideo caducan en 6h)
+
+    data class CachedStream(val url: String, val cachedAtMs: Long)
+
     private var appContext: Context? = null
     private val scope = CoroutineScope(Dispatchers.Main + Job())
     private var loadJob: Job? = null
-    val streamCache = LruCache<String, String>(60)
+    val streamCache = LruCache<String, CachedStream>(60)
+    private var retriedTrackId: String? = null
+    private var consecutiveFailureCount: Int = 0
+
+    private fun getValidCachedStream(vid: String): String? {
+        val entry = streamCache.get(vid) ?: return null
+        val ageMs = System.currentTimeMillis() - entry.cachedAtMs
+        return if (ageMs < STREAM_CACHE_TTL_MS) {
+            entry.url
+        } else {
+            streamCache.remove(vid)
+            null
+        }
+    }
+
+    private fun cacheStream(vid: String, url: String) {
+        streamCache.put(vid, CachedStream(url, System.currentTimeMillis()))
+    }
+
+    private fun buildMediaSource(streamUrl: String): MediaSource {
+        val httpFactory = getHttpDataSourceFactory(streamUrl)
+        val isHls = streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains("manifest", ignoreCase = true)
+        return if (isHls) {
+            HlsMediaSource.Factory(httpFactory)
+                .setAllowChunklessPreparation(true)
+                .createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(Uri.parse(streamUrl))
+                        .setMimeType(MimeTypes.APPLICATION_M3U8)
+                        .build()
+                )
+        } else if (streamUrl.contains("c=IOS") || streamUrl.contains("c%3DIOS")) {
+            val chunkedFactory = ChunkedHttpDataSource.Factory(httpFactory, 512 * 1024L)
+            ProgressiveMediaSource.Factory(chunkedFactory)
+                .createMediaSource(MediaItem.fromUri(Uri.parse(streamUrl)))
+        } else {
+            ProgressiveMediaSource.Factory(httpFactory)
+                .createMediaSource(MediaItem.fromUri(Uri.parse(streamUrl)))
+        }
+    }
+
+    private fun skipFailedTrack(failedTrack: SearchResult?) {
+        consecutiveFailureCount++
+        val title = failedTrack?.title ?: "esta pista"
+        if (queue.size > 1 && consecutiveFailureCount < queue.size) {
+            appContext?.let {
+                Toast.makeText(it, "No se pudo reproducir \"$title\". Saltando a la siguiente…", Toast.LENGTH_SHORT).show()
+            }
+            playNext()
+        } else {
+            appContext?.let {
+                Toast.makeText(it, "No se pudo reproducir \"$title\"", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     var userSelectedResolution: String = "1080p"
 
@@ -162,6 +221,7 @@ object PlaybackManager {
                             }
                             Player.STATE_READY -> {
                                 isLoadingTrack = false
+                                consecutiveFailureCount = 0
                                 onLoadingStateListener?.invoke(false)
                                 val sessionId = player?.audioSessionId ?: 0
                                 if (sessionId != 0) {
@@ -259,11 +319,52 @@ object PlaybackManager {
                             return
                         }
 
-                        // Si no es posible recuperar, NO entrar en bucle infinito saltando temas.
-                        // Mantener la pista actual y avisar al usuario.
-                        appContext?.let {
-                            Toast.makeText(it, "No se pudo reproducir este contenido", Toast.LENGTH_SHORT).show()
+                        val currentTrack = getCurrentTrack()
+                        val rawUrl = currentTrack?.let {
+                            if (isVideoMode) it.videoUrl.ifEmpty { it.audioUrl } else it.audioUrl.ifEmpty { it.videoUrl }
+                        } ?: ""
+                        val isLocal = rawUrl.startsWith("/") || rawUrl.startsWith("file://")
+
+                        // Si es una pista en línea y aún no la reintentamos, re-resolver URL fresca UNA vez y reanudar en la misma posición
+                        if (currentTrack != null && !isLocal && retriedTrackId != currentTrack.id &&
+                            (rawUrl.contains("youtube.com") || rawUrl.contains("youtu.be") || rawUrl.startsWith("yt_") || rawUrl.length == 11)
+                        ) {
+                            retriedTrackId = currentTrack.id
+                            val vid = cleanVideoId(rawUrl)
+                            val currentPos = getCurrentPositionMs()
+                            streamCache.remove(vid)
+                            Log.w(TAG, "Reintentando '${currentTrack.title}' con URL fresca en posición ${currentPos}ms...")
+
+                            isLoadingTrack = true
+                            onLoadingStateListener?.invoke(true)
+                            loadJob?.cancel()
+                            loadJob = scope.launch {
+                                val freshUrl = withContext(Dispatchers.IO) {
+                                    YouTubeService().resolveStreamUrl(vid, isAudioOnly = !isVideoMode)
+                                }
+                                if (!freshUrl.isNullOrEmpty()) {
+                                    try {
+                                        cacheStream(vid, freshUrl)
+                                        player?.setMediaSource(buildMediaSource(freshUrl), currentPos)
+                                        player?.playWhenReady = true
+                                        player?.prepare()
+                                        player?.play()
+                                        isLoadingTrack = false
+                                        onLoadingStateListener?.invoke(false)
+                                        return@launch
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Error en reintento de stream para ${currentTrack.title}", e)
+                                    }
+                                }
+                                isLoadingTrack = false
+                                onLoadingStateListener?.invoke(false)
+                                skipFailedTrack(currentTrack)
+                            }
+                            return
                         }
+
+                        // Si ya se reintentó o no es recuperable, saltar a la siguiente con aviso (nunca quedar parado)
+                        skipFailedTrack(currentTrack)
                     }
 
                     override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -392,7 +493,7 @@ object PlaybackManager {
                 rawUrl
             } else if (rawUrl.contains("youtube.com") || rawUrl.contains("youtu.be") || rawUrl.startsWith("yt_") || rawUrl.length == 11) {
                 val vid = cleanVideoId(rawUrl)
-                val cached = streamCache.get(vid)
+                val cached = getValidCachedStream(vid)
                 if (!cached.isNullOrEmpty()) {
                     cached
                 } else {
@@ -400,19 +501,23 @@ object PlaybackManager {
                         YouTubeService().resolveStreamUrl(vid, isAudioOnly = false)
                     }
                     if (!resolved.isNullOrEmpty()) {
-                        streamCache.put(vid, resolved)
+                        cacheStream(vid, resolved)
                         resolved
                     } else null
                 }
             } else rawUrl
 
             if (!streamUrl.isNullOrEmpty()) {
-                val uri = if (streamUrl.startsWith("/")) Uri.fromFile(File(streamUrl)) else Uri.parse(streamUrl)
                 try {
-                    val httpFactory = getHttpDataSourceFactory(streamUrl)
-                    val source = ProgressiveMediaSource.Factory(httpFactory)
-                        .createMediaSource(MediaItem.fromUri(uri))
+                    val source = if (streamUrl.startsWith("/") || streamUrl.startsWith("file://")) {
+                        val uri = Uri.fromFile(File(streamUrl.removePrefix("file://")))
+                        ProgressiveMediaSource.Factory(getHttpDataSourceFactory(streamUrl))
+                            .createMediaSource(MediaItem.fromUri(uri))
+                    } else {
+                        buildMediaSource(streamUrl)
+                    }
                     player?.setMediaSource(source, startPosMs)
+                    player?.playWhenReady = true
                     player?.prepare()
                     player?.play()
                 } catch (e: Exception) {
@@ -693,6 +798,7 @@ object PlaybackManager {
 
         // 1. Detener reproducción anterior de inmediato para evitar que se quede pegada
         player?.stop()
+        retriedTrackId = null
         currentVideoResolution = userSelectedResolution
 
         isLoadingTrack = true
@@ -738,7 +844,7 @@ object PlaybackManager {
                 }
 
                 // Modo Audio o fallback de video
-                val cached = streamCache.get(vid)
+                val cached = getValidCachedStream(vid)
                 val streamUrl = if (!cached.isNullOrEmpty()) {
                     cached
                 } else {
@@ -746,28 +852,27 @@ object PlaybackManager {
                         YouTubeService().resolveStreamUrl(vid, isAudioOnly = !isVideoMode)
                     }
                     if (!resolved.isNullOrEmpty()) {
-                        streamCache.put(vid, resolved)
+                        cacheStream(vid, resolved)
                         resolved
                     } else null
                 }
 
                 if (!streamUrl.isNullOrEmpty()) {
                     try {
-                        val httpFactory = getHttpDataSourceFactory(streamUrl)
-                        val source = ProgressiveMediaSource.Factory(httpFactory)
-                            .createMediaSource(MediaItem.fromUri(Uri.parse(streamUrl)))
-                        player?.setMediaSource(source)
+                        player?.setMediaSource(buildMediaSource(streamUrl))
                         player?.playWhenReady = true
                         player?.prepare()
                         player?.play()
                     } catch (e: Exception) {
                         Log.e(TAG, "Error preparando ExoPlayer", e)
+                        skipFailedTrack(track)
                     }
                 } else {
                     Log.e(TAG, "No se pudo obtener stream para: ${track.title}")
-                    appContext?.let {
-                        Toast.makeText(it, "No se pudo cargar este video", Toast.LENGTH_SHORT).show()
-                    }
+                    isLoadingTrack = false
+                    onLoadingStateListener?.invoke(false)
+                    skipFailedTrack(track)
+                    return@launch
                 }
             } else {
                 try {
