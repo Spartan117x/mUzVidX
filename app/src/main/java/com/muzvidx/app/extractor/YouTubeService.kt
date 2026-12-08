@@ -849,7 +849,6 @@ class YouTubeService {
             }
             cleanId = cleanId.removePrefix("yt_").removePrefix("yt_vid_")
 
-            // 1. Cliente ANDROID para stream progresivo (itag 18: HTTP 200 directo sin bloqueos 403)
             val androidPayload = """
                 {
                     "videoId": "$cleanId",
@@ -865,14 +864,6 @@ class YouTubeService {
                 }
             """.trimIndent()
 
-            val json = post(PLAYER_URL, androidPayload, USER_AGENT_ANDROID)
-            val progUrl = extractProgressiveFromPlayerJson(json)
-            if (!progUrl.isNullOrEmpty()) {
-                Log.i(TAG, "Stream progresivo resuelto (ANDROID itag 18): $cleanId")
-                return@withContext progUrl
-            }
-
-            // 2. Fallback: Cliente IOS
             val iosPayload = """
                 {
                     "videoId": "$cleanId",
@@ -888,11 +879,33 @@ class YouTubeService {
                 }
             """.trimIndent()
 
-            val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
-            val streamUrl = extractAudioFromPlayerJson(iosJson)
-            if (!streamUrl.isNullOrEmpty()) {
-                Log.i(TAG, "Stream audio fallback resuelto (IOS): $cleanId")
-                return@withContext streamUrl
+            // Intentar hasta 2 veces (ANDROID itag 18 -> IOS audio) porque ANDROID es intermitente
+            for (attempt in 1..2) {
+                val json = post(PLAYER_URL, androidPayload, USER_AGENT_ANDROID)
+                val progUrl = extractProgressiveFromPlayerJson(json)
+                if (!progUrl.isNullOrEmpty()) {
+                    Log.i(TAG, "Stream progresivo resuelto (ANDROID itag 18, intento $attempt): $cleanId")
+                    return@withContext progUrl
+                }
+
+                val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
+                val streamUrl = extractAudioFromPlayerJson(iosJson)
+                if (!streamUrl.isNullOrEmpty()) {
+                    Log.i(TAG, "Stream audio fallback resuelto (IOS, intento $attempt): $cleanId")
+                    return@withContext streamUrl
+                }
+            }
+
+            // Respaldo final: manifiesto HLS de VISIONOS
+            try {
+                val bundle = resolveVideoStreams(cleanId)
+                val hlsFallback = bundle?.hlsManifestUrl
+                if (!hlsFallback.isNullOrEmpty()) {
+                    Log.i(TAG, "Stream resuelto por respaldo HLS VISIONOS: $cleanId")
+                    return@withContext hlsFallback
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Respaldo VISIONOS HLS falló para $cleanId: ${e.message}")
             }
 
             null
