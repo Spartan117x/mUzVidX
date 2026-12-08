@@ -836,76 +836,100 @@ class YouTubeService {
      * Resuelve el stream directo real (audio AAC o video MP4) sin dependencias externas
      */
     suspend fun resolveStreamUrl(videoId: String, isAudioOnly: Boolean): String? =
+        resolveNextStreamCandidate(videoId, isAudioOnly, emptySet())?.second
+
+    /**
+     * Resuelve el stream usando rotación de estrategias multi-cliente.
+     * Para solo audio prioriza VISIONOS_AUDIO_HLS (100% estable, puro AAC, sin 403 ni video),
+     * luego ANDROID_PROG (itag 18), luego IOS_AUDIO (itag 140), luego VISIONOS_MASTER_HLS.
+     * Si una estrategia falla en reproducción, la siguiente llamada la omite y rota al siguiente cliente.
+     */
+    suspend fun resolveNextStreamCandidate(
+        videoId: String,
+        isAudioOnly: Boolean,
+        failedStrategies: Set<String>
+    ): Pair<String, String>? =
         withContext(Dispatchers.IO) {
-            var cleanId = videoId.trim()
-            if (cleanId.contains("v=")) {
-                cleanId = cleanId.substringAfter("v=").substringBefore("&")
-            } else if (cleanId.contains("youtu.be/")) {
-                cleanId = cleanId.substringAfter("youtu.be/").substringBefore("?").substringBefore("&")
-            } else if (cleanId.contains("/shorts/")) {
-                cleanId = cleanId.substringAfter("/shorts/").substringBefore("?").substringBefore("&")
-            } else if (cleanId.contains("/embed/")) {
-                cleanId = cleanId.substringAfter("/embed/").substringBefore("?").substringBefore("&")
-            }
-            cleanId = cleanId.removePrefix("yt_").removePrefix("yt_vid_")
+            val cleanId = cleanVideoId(videoId)
 
-            val androidPayload = """
-                {
-                    "videoId": "$cleanId",
-                    "context": {
-                        "client": {
-                            "clientName": "ANDROID",
-                            "clientVersion": "21.03.36",
-                            "androidSdkVersion": 36,
-                            "hl": "es",
-                            "gl": "US"
-                        }
-                    }
-                }
-            """.trimIndent()
-
-            val iosPayload = """
-                {
-                    "videoId": "$cleanId",
-                    "context": {
-                        "client": {
-                            "clientName": "IOS",
-                            "clientVersion": "20.11.6",
-                            "deviceModel": "iPhone10,4",
-                            "hl": "es",
-                            "gl": "US"
-                        }
-                    }
-                }
-            """.trimIndent()
-
-            // Intentar hasta 2 veces (ANDROID itag 18 -> IOS audio) porque ANDROID es intermitente
-            for (attempt in 1..2) {
-                val json = post(PLAYER_URL, androidPayload, USER_AGENT_ANDROID)
-                val progUrl = extractProgressiveFromPlayerJson(json)
-                if (!progUrl.isNullOrEmpty()) {
-                    Log.i(TAG, "Stream progresivo resuelto (ANDROID itag 18, intento $attempt): $cleanId")
-                    return@withContext progUrl
-                }
-
-                val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
-                val streamUrl = extractAudioFromPlayerJson(iosJson)
-                if (!streamUrl.isNullOrEmpty()) {
-                    Log.i(TAG, "Stream audio fallback resuelto (IOS, intento $attempt): $cleanId")
-                    return@withContext streamUrl
-                }
+            val strategyOrder = if (isAudioOnly) {
+                listOf("VISIONOS_AUDIO_HLS", "ANDROID_PROG", "IOS_AUDIO", "VISIONOS_MASTER_HLS")
+            } else {
+                listOf("ANDROID_PROG", "VISIONOS_MASTER_HLS", "IOS_AUDIO")
             }
 
-            // Respaldo final: manifiesto HLS de VISIONOS
-            try {
-                val bundle = resolveVideoStreams(cleanId)
-                val hlsFallback = bundle?.hlsManifestUrl
-                if (!hlsFallback.isNullOrEmpty()) {
-                    Log.i(TAG, "Stream resuelto por respaldo HLS VISIONOS: $cleanId")
-                    return@withContext hlsFallback
+            for (strategy in strategyOrder) {
+                if (strategy in failedStrategies) continue
+                try {
+                    when (strategy) {
+                        "VISIONOS_AUDIO_HLS" -> {
+                            val bundle = resolveVideoStreams(cleanId)
+                            val hlsUrl = bundle?.hlsManifestUrl
+                            if (!hlsUrl.isNullOrEmpty()) {
+                                val hlsInfo = parseHlsMasterPlaylist(hlsUrl)
+                                val audioPl = hlsInfo?.audioPlaylistUrl
+                                if (!audioPl.isNullOrEmpty()) {
+                                    Log.i(TAG, "Stream audio puro resuelto (VISIONOS_AUDIO_HLS): $cleanId")
+                                    return@withContext "VISIONOS_AUDIO_HLS" to audioPl
+                                }
+                            }
+                        }
+                        "ANDROID_PROG" -> {
+                            val androidPayload = """
+                                {
+                                    "videoId": "$cleanId",
+                                    "context": {
+                                        "client": {
+                                            "clientName": "ANDROID",
+                                            "clientVersion": "21.03.36",
+                                            "androidSdkVersion": 36,
+                                            "hl": "es",
+                                            "gl": "US"
+                                        }
+                                    }
+                                }
+                            """.trimIndent()
+                            val json = post(PLAYER_URL, androidPayload, USER_AGENT_ANDROID)
+                            val progUrl = extractProgressiveFromPlayerJson(json)
+                            if (!progUrl.isNullOrEmpty()) {
+                                Log.i(TAG, "Stream progresivo resuelto (ANDROID_PROG itag 18): $cleanId")
+                                return@withContext "ANDROID_PROG" to progUrl
+                            }
+                        }
+                        "IOS_AUDIO" -> {
+                            val iosPayload = """
+                                {
+                                    "videoId": "$cleanId",
+                                    "context": {
+                                        "client": {
+                                            "clientName": "IOS",
+                                            "clientVersion": "20.11.6",
+                                            "deviceModel": "iPhone10,4",
+                                            "hl": "es",
+                                            "gl": "US"
+                                        }
+                                    }
+                                }
+                            """.trimIndent()
+                            val iosJson = post(PLAYER_URL, iosPayload, USER_AGENT_IOS)
+                            val streamUrl = extractAudioFromPlayerJson(iosJson)
+                            if (!streamUrl.isNullOrEmpty()) {
+                                Log.i(TAG, "Stream audio resuelto (IOS_AUDIO): $cleanId")
+                                return@withContext "IOS_AUDIO" to streamUrl
+                            }
+                        }
+                        "VISIONOS_MASTER_HLS" -> {
+                            val bundle = resolveVideoStreams(cleanId)
+                            val hlsFallback = bundle?.hlsManifestUrl
+                            if (!hlsFallback.isNullOrEmpty()) {
+                                Log.i(TAG, "Stream resuelto por respaldo maestro (VISIONOS_MASTER_HLS): $cleanId")
+                                return@withContext "VISIONOS_MASTER_HLS" to hlsFallback
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Estrategia $strategy falló para $cleanId: ${e.message}")
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Respaldo VISIONOS HLS falló para $cleanId: ${e.message}")
             }
 
             null

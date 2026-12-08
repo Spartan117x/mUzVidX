@@ -23,6 +23,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import com.muzvidx.app.extractor.VideoStreamsBundle
 import com.muzvidx.app.extractor.YouTubeService
 import com.muzvidx.app.model.ResultType
@@ -69,36 +70,40 @@ object PlaybackManager {
 
     private const val STREAM_CACHE_TTL_MS = 45L * 60L * 1000L // 45 min (URLs de GoogleVideo caducan en 6h)
 
-    data class CachedStream(val url: String, val cachedAtMs: Long)
+    data class CachedStream(val strategy: String, val url: String, val cachedAtMs: Long)
 
     private var appContext: Context? = null
     private val scope = CoroutineScope(Dispatchers.Main + Job())
     private var loadJob: Job? = null
+    private var preloadJob: Job? = null
     val streamCache = LruCache<String, CachedStream>(60)
-    private var retriedTrackId: String? = null
+    private val failedStrategiesForCurrentTrack = mutableSetOf<String>()
+    private var currentStrategyName: String = ""
     private var consecutiveFailureCount: Int = 0
 
-    private fun getValidCachedStream(vid: String): String? {
+    private fun getValidCachedStream(vid: String): CachedStream? {
         val entry = streamCache.get(vid) ?: return null
         val ageMs = System.currentTimeMillis() - entry.cachedAtMs
         return if (ageMs < STREAM_CACHE_TTL_MS) {
-            entry.url
+            entry
         } else {
             streamCache.remove(vid)
             null
         }
     }
 
-    private fun cacheStream(vid: String, url: String) {
-        streamCache.put(vid, CachedStream(url, System.currentTimeMillis()))
+    private fun cacheStream(vid: String, strategy: String, url: String) {
+        streamCache.put(vid, CachedStream(strategy, url, System.currentTimeMillis()))
     }
 
     private fun buildMediaSource(streamUrl: String): MediaSource {
         val httpFactory = getHttpDataSourceFactory(streamUrl)
+        val errorPolicy = DefaultLoadErrorHandlingPolicy(5)
         val isHls = streamUrl.contains(".m3u8", ignoreCase = true) || streamUrl.contains("manifest", ignoreCase = true)
         return if (isHls) {
             HlsMediaSource.Factory(httpFactory)
                 .setAllowChunklessPreparation(true)
+                .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(
                     MediaItem.Builder()
                         .setUri(Uri.parse(streamUrl))
@@ -108,10 +113,35 @@ object PlaybackManager {
         } else if (streamUrl.contains("c=IOS") || streamUrl.contains("c%3DIOS")) {
             val chunkedFactory = ChunkedHttpDataSource.Factory(httpFactory, 512 * 1024L)
             ProgressiveMediaSource.Factory(chunkedFactory)
+                .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(MediaItem.fromUri(Uri.parse(streamUrl)))
         } else {
             ProgressiveMediaSource.Factory(httpFactory)
+                .setLoadErrorHandlingPolicy(errorPolicy)
                 .createMediaSource(MediaItem.fromUri(Uri.parse(streamUrl)))
+        }
+    }
+
+    private fun preloadNextTrack() {
+        if (queue.size <= 1 || isVideoMode) return
+        val nextIdx = (currentIndex + 1) % queue.size
+        val nextTrack = queue.getOrNull(nextIdx) ?: return
+        val rawUrl = nextTrack.audioUrl.ifEmpty { nextTrack.videoUrl }
+        if (!(rawUrl.contains("youtube.com") || rawUrl.contains("youtu.be") || rawUrl.startsWith("yt_") || rawUrl.length == 11)) {
+            return
+        }
+        val vid = cleanVideoId(rawUrl)
+        if (getValidCachedStream(vid) != null) return
+
+        preloadJob?.cancel()
+        preloadJob = scope.launch(Dispatchers.IO) {
+            try {
+                val candidate = YouTubeService().resolveNextStreamCandidate(vid, isAudioOnly = true, emptySet())
+                if (candidate != null) {
+                    cacheStream(vid, candidate.first, candidate.second)
+                    Log.i(TAG, "Pre-resuelta siguiente pista '${nextTrack.title}' (${candidate.first})")
+                }
+            } catch (_: Exception) {}
         }
     }
 
@@ -227,6 +257,7 @@ object PlaybackManager {
                                 if (sessionId != 0) {
                                     AudioEqualizerManager.init(app, sessionId)
                                 }
+                                preloadNextTrack()
                             }
                             Player.STATE_ENDED -> {
                                 isLoadingTrack = false
@@ -325,27 +356,34 @@ object PlaybackManager {
                         } ?: ""
                         val isLocal = rawUrl.startsWith("/") || rawUrl.startsWith("file://")
 
-                        // Si es una pista en línea y aún no la reintentamos, re-resolver URL fresca UNA vez y reanudar en la misma posición
-                        if (currentTrack != null && !isLocal && retriedTrackId != currentTrack.id &&
+                        // Marcar la estrategia actual como fallida y rotar automáticamente al siguiente cliente disponible
+                        if (currentTrack != null && !isLocal &&
                             (rawUrl.contains("youtube.com") || rawUrl.contains("youtu.be") || rawUrl.startsWith("yt_") || rawUrl.length == 11)
                         ) {
-                            retriedTrackId = currentTrack.id
                             val vid = cleanVideoId(rawUrl)
                             val currentPos = getCurrentPositionMs()
+                            if (currentStrategyName.isNotEmpty()) {
+                                failedStrategiesForCurrentTrack.add(currentStrategyName)
+                            }
                             streamCache.remove(vid)
-                            Log.w(TAG, "Reintentando '${currentTrack.title}' con URL fresca en posición ${currentPos}ms...")
 
                             isLoadingTrack = true
                             onLoadingStateListener?.invoke(true)
                             loadJob?.cancel()
                             loadJob = scope.launch {
-                                val freshUrl = withContext(Dispatchers.IO) {
-                                    YouTubeService().resolveStreamUrl(vid, isAudioOnly = !isVideoMode)
+                                val candidate = withContext(Dispatchers.IO) {
+                                    YouTubeService().resolveNextStreamCandidate(
+                                        videoId = vid,
+                                        isAudioOnly = !isVideoMode,
+                                        failedStrategies = failedStrategiesForCurrentTrack
+                                    )
                                 }
-                                if (!freshUrl.isNullOrEmpty()) {
+                                if (candidate != null) {
+                                    currentStrategyName = candidate.first
+                                    Log.w(TAG, "Rotando '${currentTrack.title}' a estrategia ${candidate.first} en posición ${currentPos}ms...")
                                     try {
-                                        cacheStream(vid, freshUrl)
-                                        player?.setMediaSource(buildMediaSource(freshUrl), currentPos)
+                                        cacheStream(vid, candidate.first, candidate.second)
+                                        player?.setMediaSource(buildMediaSource(candidate.second), currentPos)
                                         player?.playWhenReady = true
                                         player?.prepare()
                                         player?.play()
@@ -353,7 +391,8 @@ object PlaybackManager {
                                         onLoadingStateListener?.invoke(false)
                                         return@launch
                                     } catch (e: Exception) {
-                                        Log.e(TAG, "Error en reintento de stream para ${currentTrack.title}", e)
+                                        Log.e(TAG, "Error preparando estrategia ${candidate.first} para ${currentTrack.title}", e)
+                                        failedStrategiesForCurrentTrack.add(candidate.first)
                                     }
                                 }
                                 isLoadingTrack = false
@@ -494,15 +533,15 @@ object PlaybackManager {
             } else if (rawUrl.contains("youtube.com") || rawUrl.contains("youtu.be") || rawUrl.startsWith("yt_") || rawUrl.length == 11) {
                 val vid = cleanVideoId(rawUrl)
                 val cached = getValidCachedStream(vid)
-                if (!cached.isNullOrEmpty()) {
-                    cached
+                if (cached != null) {
+                    cached.url
                 } else {
-                    val resolved = withContext(Dispatchers.IO) {
-                        YouTubeService().resolveStreamUrl(vid, isAudioOnly = false)
+                    val candidate = withContext(Dispatchers.IO) {
+                        YouTubeService().resolveNextStreamCandidate(vid, isAudioOnly = false, emptySet())
                     }
-                    if (!resolved.isNullOrEmpty()) {
-                        cacheStream(vid, resolved)
-                        resolved
+                    if (candidate != null) {
+                        cacheStream(vid, candidate.first, candidate.second)
+                        candidate.second
                     } else null
                 }
             } else rawUrl
@@ -798,7 +837,8 @@ object PlaybackManager {
 
         // 1. Detener reproducción anterior de inmediato para evitar que se quede pegada
         player?.stop()
-        retriedTrackId = null
+        failedStrategiesForCurrentTrack.clear()
+        currentStrategyName = ""
         currentVideoResolution = userSelectedResolution
 
         isLoadingTrack = true
@@ -850,15 +890,21 @@ object PlaybackManager {
 
                 // Modo Audio o fallback de video
                 val cached = getValidCachedStream(vid)
-                val streamUrl = if (!cached.isNullOrEmpty()) {
-                    cached
+                val streamUrl = if (cached != null) {
+                    currentStrategyName = cached.strategy
+                    cached.url
                 } else {
-                    val resolved = withContext(Dispatchers.IO) {
-                        YouTubeService().resolveStreamUrl(vid, isAudioOnly = !isVideoMode)
+                    val candidate = withContext(Dispatchers.IO) {
+                        YouTubeService().resolveNextStreamCandidate(
+                            videoId = vid,
+                            isAudioOnly = !isVideoMode,
+                            failedStrategies = failedStrategiesForCurrentTrack
+                        )
                     }
-                    if (!resolved.isNullOrEmpty()) {
-                        cacheStream(vid, resolved)
-                        resolved
+                    if (candidate != null) {
+                        currentStrategyName = candidate.first
+                        cacheStream(vid, candidate.first, candidate.second)
+                        candidate.second
                     } else null
                 }
 
