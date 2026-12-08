@@ -299,7 +299,7 @@ class DownloadsFragment : Fragment() {
                     if (which == 0) launchShare(mimeMedia) else launchCast()
                 } else {
                     when (which) {
-                        0 -> launchShare("application/octet-stream", asDocument = true) // Evita que FileProvider y WhatsApp lo traten como AUD-
+                        0 -> launchShare("application/octet-stream", asDocument = true)
                         1 -> launchShare(mimeMedia, asDocument = false)
                         else -> launchCast()
                     }
