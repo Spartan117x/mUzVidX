@@ -314,6 +314,35 @@ object DownloadQueueManager {
                             Log.w(TAG, "Marcando descarga incompleta no recuperable: ${entity.title}")
                             db.downloadDao().update(entity.copy(status = "ERROR", progress = 0))
                         }
+                    } else if (entity.status == "READY") {
+                        // Migrar registros antiguos que aún apuntan a Android/data o carpetas previas hacia Download/mUzVidX Música|Videos
+                        val currentPath = if (entity.type == "VIDEO") entity.originalPath else (entity.mp3Path ?: entity.originalPath)
+                        if (currentPath.contains("/Android/data/") || currentPath.contains("/Music/mUzVidX/") || currentPath.contains("/Movies/mUzVidX/")) {
+                            val oldFile = File(currentPath)
+                            if (oldFile.exists() && oldFile.length() > 1000) {
+                                val isVid = entity.type == "VIDEO"
+                                val mime = when {
+                                    isVid -> "video/mp4"
+                                    currentPath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
+                                    else -> "audio/mp4"
+                                }
+                                val newPublicRef = AudioVideoDownloader.publishToPublicMediaFolder(
+                                    context = appCtx,
+                                    sourceFile = oldFile,
+                                    isVideo = isVid,
+                                    mimeType = mime
+                                )
+                                val updated = if (isVid) {
+                                    entity.copy(originalPath = newPublicRef)
+                                } else if (currentPath.endsWith(".mp3", ignoreCase = true)) {
+                                    entity.copy(originalPath = newPublicRef, mp3Path = newPublicRef)
+                                } else {
+                                    entity.copy(originalPath = newPublicRef)
+                                }
+                                db.downloadDao().update(updated)
+                                Log.i(TAG, "Migrado registro a carpeta pública Download/: ${entity.title} -> $newPublicRef")
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {

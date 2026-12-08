@@ -806,17 +806,22 @@ object PlaybackManager {
 
         loadJob?.cancel()
         loadJob = scope.launch {
-            if (rawUrl.startsWith("/") || rawUrl.startsWith("file://")) {
-                // Archivo local descargado
-                val cleanPath = rawUrl.removePrefix("file://")
-                val f = File(cleanPath)
-                if (!f.exists() || f.length() < 1000) {
-                    Log.e(TAG, "El archivo local no existe o está corrupto: $cleanPath")
-                    isLoadingTrack = false
-                    onLoadingStateListener?.invoke(false)
-                    return@launch
+            if (rawUrl.startsWith("/") || rawUrl.startsWith("file://") || rawUrl.startsWith("content://")) {
+                // Archivo local descargado (ruta directa o MediaStore content://)
+                val uri = if (rawUrl.startsWith("content://")) {
+                    Uri.parse(rawUrl)
+                } else {
+                    val cleanPath = rawUrl.removePrefix("file://")
+                    val f = File(cleanPath)
+                    if (!f.exists() || f.length() < 1000) {
+                        Log.e(TAG, "El archivo local no existe o está corrupto: $cleanPath")
+                        isLoadingTrack = false
+                        onLoadingStateListener?.invoke(false)
+                        return@launch
+                    }
+                    Uri.fromFile(f)
                 }
-                player?.setMediaItem(MediaItem.fromUri(Uri.fromFile(f)))
+                player?.setMediaItem(MediaItem.fromUri(uri))
                 player?.playWhenReady = true
                 player?.prepare()
                 player?.play()

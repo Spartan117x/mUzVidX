@@ -47,7 +47,11 @@ class DownloadsAdapter(
 
         val isReady = (item.status == "READY")
         val filePath = item.mp3Path ?: item.originalPath
-        val fileExists = filePath.isNotEmpty() && File(filePath).exists()
+        val fileExists = if (filePath.startsWith("content://")) {
+            isReady
+        } else {
+            filePath.isNotEmpty() && File(filePath).exists()
+        }
 
         // Formato
         if (item.type == "VIDEO") {

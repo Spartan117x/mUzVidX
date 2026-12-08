@@ -20,6 +20,18 @@
 
 ---
 
+## 📡 Novedades en v1.0.5: Descargas en `Download/`, Compartir con Título, Chromecast y Reproducción Continua Estable
+
+- **Carpetas Públicas en Descargas (`Download/`)**:
+  - **Música (MP3 / M4A)**: `Download/mUzVidX Música`
+  - **Videos (MP4)**: `Download/mUzVidX Videos`
+  - Nombres de archivo limpios (`Título - Artista.mp3`) y migración automática de descargas previas a las carpetas públicas.
+- **Compartir con Título y Metadatos**: Al compartir un audio MP3 o video MP4 (por WhatsApp, Telegram, etc.), se envía desde la carpeta pública con su título y artista completos como archivo de música/video real.
+- **Transmitir en Pantalla (Chromecast / Google TV)**: Botón **Cast** en el reproductor y opción **Transmitir en TV (Chromecast)** desde Compartir para enviar audio y video (en línea y local) a tu TV con control de reproducción desde el teléfono.
+- **Reproducción Continua Sin Cortes**: Caché de streams con caducidad de 45 minutos, reintento automático en la misma posición ante errores de red/URL caducada, respaldo multi-cliente y salto automático con aviso si una pista no está disponible.
+
+---
+
 ## 🚀 Novedades en v1.0.4: Búsquedas Paginadas de Catálogo Completo, Carpeta Pública y 6 Estilos de Barras
 
 - **Búsquedas Amplias y Paginación Infinita**: Ahora al buscar un artista (ej. *Iron Maiden*), mUzVidX carga automáticamente múltiples páginas del catálogo (~60+ pistas iniciales) y continúa cargando toda su discografía conforme te desplazas hacia abajo en Canciones, Videos y Modo Libre.

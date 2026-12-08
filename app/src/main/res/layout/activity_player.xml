@@ -260,6 +260,14 @@
             android:marqueeRepeatLimit="marquee_forever"
             android:scrollHorizontally="true" />
 
+        <androidx.mediarouter.app.MediaRouteButton
+            android:id="@+id/btnCast"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:mediaRouteTypes="user"
+            app:mediaRouteButtonTint="@color/accent"
+            android:contentDescription="Transmitir en TV (Chromecast)" />
+
         <ImageButton
             android:id="@+id/btnEqualizer"
             android:layout_width="38dp"

@@ -157,12 +157,18 @@ class DownloadsFragment : Fragment() {
     }
 
     private fun deleteEntity(db: DownloadDatabase, entity: DownloadEntity) {
+        val ctx = context?.applicationContext
         lifecycleScope.launch {
             withContext(Dispatchers.IO) {
-                if (entity.originalPath.isNotEmpty()) {
-                    File(entity.originalPath).delete()
+                listOfNotNull(entity.originalPath.takeIf { it.isNotEmpty() }, entity.mp3Path).distinct().forEach { path ->
+                    try {
+                        if (path.startsWith("content://")) {
+                            ctx?.contentResolver?.delete(android.net.Uri.parse(path), null, null)
+                        } else {
+                            File(path).delete()
+                        }
+                    } catch (_: Exception) {}
                 }
-                entity.mp3Path?.let { File(it).delete() }
                 db.downloadDao().delete(entity)
             }
             loadDownloads(db)
@@ -181,39 +187,101 @@ class DownloadsFragment : Fragment() {
     private fun shareEntity(entity: DownloadEntity) {
         val ctx = context ?: return
         val filePath = if (entity.type == "VIDEO") entity.originalPath else (entity.mp3Path ?: entity.originalPath)
-        val f = File(filePath)
-        if (!f.exists() || f.length() < 1000) {
-            Toast.makeText(ctx, "El archivo no está disponible para compartir", Toast.LENGTH_SHORT).show()
-            return
-        }
-        try {
-            val uri = androidx.core.content.FileProvider.getUriForFile(
+        val uri: android.net.Uri = if (filePath.startsWith("content://")) {
+            android.net.Uri.parse(filePath)
+        } else {
+            val f = File(filePath)
+            if (!f.exists() || f.length() < 1000) {
+                Toast.makeText(ctx, "El archivo no está disponible para compartir", Toast.LENGTH_SHORT).show()
+                return
+            }
+            androidx.core.content.FileProvider.getUriForFile(
                 ctx,
                 "${ctx.packageName}.fileprovider",
                 f
             )
-            val mime = when {
-                filePath.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
-                filePath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
-                else -> "audio/mp4"
-            }
-            val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-                type = mime
-                putExtra(android.content.Intent.EXTRA_STREAM, uri)
-                putExtra(android.content.Intent.EXTRA_SUBJECT, entity.title)
-                addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            startActivity(android.content.Intent.createChooser(shareIntent, "Compartir ${entity.title}"))
-        } catch (e: Exception) {
-            Toast.makeText(ctx, "No se pudo compartir: ${e.message}", Toast.LENGTH_SHORT).show()
         }
+
+        val cleanArtist = entity.artist.trim().replace(Regex("(?i)\\s*-\\s*topic|vevo"), "").trim()
+        val displayTitle = if (cleanArtist.isNotEmpty() && !cleanArtist.equals("Oficial", true) &&
+            !cleanArtist.equals("Video Oficial", true) && !entity.title.contains(cleanArtist, ignoreCase = true)
+        ) {
+            "${entity.title} - $cleanArtist"
+        } else {
+            entity.title
+        }
+
+        val mime = when {
+            entity.type == "VIDEO" || filePath.endsWith(".mp4", ignoreCase = true) -> "video/mp4"
+            entity.mp3Path != null || filePath.endsWith(".mp3", ignoreCase = true) -> "audio/mpeg"
+            else -> "audio/mp4"
+        }
+
+        val options = arrayOf(
+            "Compartir archivo (WhatsApp, Telegram, etc.)",
+            "Transmitir en TV (Chromecast)"
+        )
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(ctx)
+            .setTitle(displayTitle)
+            .setItems(options) { _, which ->
+                if (which == 0) {
+                    try {
+                        val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                            type = mime
+                            putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                            putExtra(android.content.Intent.EXTRA_SUBJECT, displayTitle)
+                            putExtra(android.content.Intent.EXTRA_TITLE, displayTitle)
+                            putExtra(android.content.Intent.EXTRA_TEXT, displayTitle)
+                            addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(android.content.Intent.createChooser(shareIntent, "Compartir $displayTitle"))
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "No se pudo compartir: ${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val castTrack = SearchResult(
+                        id = entity.id,
+                        title = entity.title,
+                        artist = cleanArtist.ifEmpty { "mUzVidX" },
+                        source = Source.YOUTUBE,
+                        type = if (entity.type == "VIDEO") ResultType.VIDEO else ResultType.TRACK,
+                        durationSec = 0,
+                        thumbUrl = "",
+                        audioUrl = filePath,
+                        videoUrl = filePath,
+                        isOfficial = false
+                    )
+                    com.muzvidx.app.cast.CastManager.init(ctx)
+                    if (com.muzvidx.app.cast.CastManager.isCasting()) {
+                        com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
+                    } else {
+                        com.muzvidx.app.cast.CastManager.onSessionStartedRequestCast = {
+                            com.muzvidx.app.cast.CastManager.castTrack(ctx, castTrack, 0L)
+                        }
+                        try {
+                            val dlg = androidx.mediarouter.app.MediaRouteChooserDialog(ctx)
+                            dlg.routeSelector = com.google.android.gms.cast.framework.CastContext.getSharedInstance(ctx).mergedSelector!!
+                            dlg.show()
+                        } catch (e: Exception) {
+                            Toast.makeText(ctx, "No se encontraron dispositivos Chromecast disponibles", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
     }
 
     private fun playEntity(entity: DownloadEntity) {
         val ctx = context ?: return
         val fileUrl = if (entity.type == "VIDEO") entity.originalPath else (entity.mp3Path ?: entity.originalPath)
-        val f = File(fileUrl)
-        if (!f.exists() || f.length() < 1000) {
+        val valid = if (fileUrl.startsWith("content://")) {
+            true
+        } else {
+            val f = File(fileUrl)
+            f.exists() && f.length() >= 1000
+        }
+        if (!valid) {
             Toast.makeText(ctx, "El archivo descargado no existe o está incompleto", Toast.LENGTH_SHORT).show()
             return
         }
@@ -221,8 +289,13 @@ class DownloadsFragment : Fragment() {
         val sourceList = if (entity.type == "VIDEO") currentVideoList else currentAudioList
         val readyQueue = sourceList.mapNotNull { item ->
             val path = if (item.type == "VIDEO") item.originalPath else (item.mp3Path ?: item.originalPath)
-            val file = File(path)
-            if (file.exists() && file.length() >= 1000) {
+            val isOk = if (path.startsWith("content://")) {
+                item.status == "READY"
+            } else {
+                val file = File(path)
+                file.exists() && file.length() >= 1000
+            }
+            if (isOk) {
                 SearchResult(
                     id = item.id,
                     title = item.title,
