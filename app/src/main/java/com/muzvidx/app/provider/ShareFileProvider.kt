@@ -7,16 +7,25 @@ import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 
 /**
- * FileProvider personalizado que permite:
- * 1) Devolver "application/octet-stream" en getType() cuando se solicita con ?doc=1
- *    (evitando que WhatsApp ignore intent.type y renombre el MP3 a AUD-YYYYMMDD-WAxxxx).
- * 2) Exponer un DISPLAY_NAME limpio (sin sufijos internos _hash) via ?name=...
+ * FileProvider personalizado para compartir descargas.
+ *
+ * Comportamiento verificado en WhatsApp:
+ * - Si getType() devuelve "audio/mpeg", WhatsApp lo procesa como nota/archivo de audio
+ *   y lo renombra a AUD-YYYYMMDD-WAxxxx.mp3.
+ * - Si getType() devuelve "application/octet-stream", WhatsApp lo envía como documento
+ *   pero MimeTypeMap.getExtensionFromMimeType("application/octet-stream") devuelve "bin",
+ *   etiquetando el mensaje como BIN.
+ * - Si getType() devuelve "application/mp3" (o "application/mp4" para m4a) cuando lleva ?doc=1,
+ *   no empieza por "audio/" (evita AUD-) y MimeTypeMap no lo mapea a "bin", por lo que
+ *   WhatsApp toma la extensión de OpenableColumns.DISPLAY_NAME (?name=...) y muestra
+ *   el título real + etiqueta "MP3".
  */
 class ShareFileProvider : FileProvider() {
 
     override fun getType(uri: Uri): String? {
         if (uri.getQueryParameter("doc") == "1") {
-            return "application/octet-stream"
+            val lower = (uri.getQueryParameter("name") ?: uri.path.orEmpty()).lowercase()
+            return if (lower.endsWith(".m4a")) "application/mp4" else "application/mp3"
         }
         return super.getType(uri)
     }
