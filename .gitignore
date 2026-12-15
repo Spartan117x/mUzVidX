@@ -67,3 +67,7 @@ screenshot*.png
 *.xml.dump
 !app/src/main/res/**
 
+
+# Notas internas: nunca subir al repo
+PARA-ANTI*
+PARA_ANTI*
