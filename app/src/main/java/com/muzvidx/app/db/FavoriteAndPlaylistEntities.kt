@@ -26,5 +26,16 @@ data class PlaylistItemEntity(
     val thumbUrl: String,
     val sourceUrl: String,
     val type: String,
-    val addedAt: Long
+    val addedAt: Long,
+    val durationSec: Long = 0L,
+    val sortOrder: Int = 0
+)
+
+data class LyricsEntity(
+    val videoId: String,
+    val source: String,
+    val plainLyrics: String,
+    val syncedLyrics: String,
+    val attribution: String,
+    val updatedAt: Long
 )

@@ -14,6 +14,7 @@ import com.muzvidx.app.databinding.ActivityMainBinding
 import com.muzvidx.app.player.PlaybackManager
 import com.muzvidx.app.ui.fragments.ConverterFragment
 import com.muzvidx.app.ui.fragments.DownloadsFragment
+import com.muzvidx.app.ui.fragments.PlaylistsFragment
 import com.muzvidx.app.ui.fragments.SearchFragment
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -44,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private val searchFragment = SearchFragment()
     private val downloadsFragment = DownloadsFragment()
+    private val playlistsFragment = PlaylistsFragment()
     private val converterFragment = ConverterFragment()
     private val mainScope = CoroutineScope(Dispatchers.Main)
     private var miniPollJob: Job? = null
@@ -68,6 +70,7 @@ class MainActivity : AppCompatActivity() {
             when (item.itemId) {
                 R.id.nav_search -> showFragment(searchFragment)
                 R.id.nav_downloads -> showFragment(downloadsFragment)
+                R.id.nav_playlists -> showFragment(playlistsFragment)
                 R.id.nav_converter -> showFragment(converterFragment)
             }
             true

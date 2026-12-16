@@ -17,7 +17,8 @@ class SearchResultsAdapter(
     private var results: List<SearchResult>,
     private val onPlayItem: (SearchResult, Int) -> Unit,
     private val onDownloadAudio: (SearchResult) -> Unit,
-    private val onDownloadVideo: (SearchResult) -> Unit
+    private val onDownloadVideo: (SearchResult) -> Unit,
+    private val onAddToPlaylist: (SearchResult) -> Unit = {}
 ) : RecyclerView.Adapter<SearchResultsAdapter.ResultViewHolder>() {
 
     inner class ResultViewHolder(val binding: ItemSearchResultBinding) :
@@ -56,6 +57,7 @@ class SearchResultsAdapter(
         }
 
         // Animación táctil de pulsación
+        applyTouchFeedback(holder.binding.btnAddToPlaylist)
         applyTouchFeedback(holder.binding.btnDownloadAudio)
         applyTouchFeedback(holder.binding.btnDownloadVideo)
         applyTouchFeedback(holder.binding.root)
@@ -86,6 +88,14 @@ class SearchResultsAdapter(
         // Tap o D-pad Center en el elemento -> Reproducir en mUzVidX
         holder.binding.root.setOnClickListener {
             onPlayItem(item, position)
+        }
+        // Mantener presionado -> Agregar a Playlist sin interrumpir reproducción
+        holder.binding.root.setOnLongClickListener {
+            onAddToPlaylist(item)
+            true
+        }
+        holder.binding.btnAddToPlaylist.setOnClickListener {
+            onAddToPlaylist(item)
         }
 
         holder.binding.btnDownloadVideo.visibility = View.VISIBLE

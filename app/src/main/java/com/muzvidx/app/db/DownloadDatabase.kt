@@ -8,7 +8,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import java.util.UUID
 
 class DownloadDatabase private constructor(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "muzvidx_downloads.db", null, 2) {
+    SQLiteOpenHelper(context.applicationContext, "muzvidx_downloads.db", null, 3) {
 
     private val dao = object : DownloadDao {
         override fun insert(entity: DownloadEntity) {
@@ -155,6 +155,12 @@ class DownloadDatabase private constructor(context: Context) :
             return id
         }
 
+        override fun renamePlaylist(playlistId: String, newName: String) {
+            val db = writableDatabase
+            val values = ContentValues().apply { put("name", newName.trim()) }
+            db.update("playlists", values, "id = ?", arrayOf(playlistId))
+        }
+
         override fun getAllPlaylists(): List<PlaylistEntity> {
             val db = readableDatabase
             val list = mutableListOf<PlaylistEntity>()
@@ -189,6 +195,18 @@ class DownloadDatabase private constructor(context: Context) :
 
         override fun addTrackToPlaylist(item: PlaylistItemEntity) {
             val db = writableDatabase
+            val nextOrder = if (item.sortOrder > 0) {
+                item.sortOrder
+            } else {
+                var maxOrder = 0
+                db.rawQuery(
+                    "SELECT COALESCE(MAX(sortOrder), 0) FROM playlist_items WHERE playlistId = ?",
+                    arrayOf(item.playlistId)
+                ).use { c ->
+                    if (c.moveToFirst()) maxOrder = c.getInt(0)
+                }
+                maxOrder + 1
+            }
             val values = ContentValues().apply {
                 put("id", item.id.ifEmpty { UUID.randomUUID().toString() })
                 put("playlistId", item.playlistId)
@@ -199,6 +217,8 @@ class DownloadDatabase private constructor(context: Context) :
                 put("sourceUrl", item.sourceUrl)
                 put("type", item.type)
                 put("addedAt", item.addedAt)
+                put("durationSec", item.durationSec)
+                put("sortOrder", nextOrder)
             }
             db.insertWithOnConflict("playlist_items", null, values, SQLiteDatabase.CONFLICT_REPLACE)
         }
@@ -207,10 +227,12 @@ class DownloadDatabase private constructor(context: Context) :
             val db = readableDatabase
             val list = mutableListOf<PlaylistItemEntity>()
             val cursor = db.rawQuery(
-                "SELECT * FROM playlist_items WHERE playlistId = ? ORDER BY addedAt ASC",
+                "SELECT * FROM playlist_items WHERE playlistId = ? ORDER BY sortOrder ASC, addedAt ASC",
                 arrayOf(playlistId)
             )
             cursor.use {
+                val durIdx = it.getColumnIndex("durationSec")
+                val orderIdx = it.getColumnIndex("sortOrder")
                 while (it.moveToNext()) {
                     list.add(
                         PlaylistItemEntity(
@@ -222,7 +244,9 @@ class DownloadDatabase private constructor(context: Context) :
                             thumbUrl = it.getString(it.getColumnIndexOrThrow("thumbUrl")),
                             sourceUrl = it.getString(it.getColumnIndexOrThrow("sourceUrl")),
                             type = it.getString(it.getColumnIndexOrThrow("type")),
-                            addedAt = it.getLong(it.getColumnIndexOrThrow("addedAt"))
+                            addedAt = it.getLong(it.getColumnIndexOrThrow("addedAt")),
+                            durationSec = if (durIdx >= 0) it.getLong(durIdx) else 0L,
+                            sortOrder = if (orderIdx >= 0) it.getInt(orderIdx) else 0
                         )
                     )
                 }
@@ -233,6 +257,62 @@ class DownloadDatabase private constructor(context: Context) :
         override fun removeTrackFromPlaylist(itemId: String) {
             val db = writableDatabase
             db.delete("playlist_items", "id = ?", arrayOf(itemId))
+        }
+
+        override fun movePlaylistItem(playlistId: String, itemId: String, moveUp: Boolean): Boolean {
+            val items = getTracksForPlaylist(playlistId).toMutableList()
+            val idx = items.indexOfFirst { it.id == itemId }
+            if (idx < 0) return false
+            val targetIdx = if (moveUp) idx - 1 else idx + 1
+            if (targetIdx !in items.indices) return false
+
+            val moved = items.removeAt(idx)
+            items.add(targetIdx, moved)
+
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                items.forEachIndexed { index, entry ->
+                    val values = ContentValues().apply { put("sortOrder", index + 1) }
+                    db.update("playlist_items", values, "id = ?", arrayOf(entry.id))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            return true
+        }
+
+        // ==================== LETRAS ====================
+        override fun getLyrics(videoId: String): LyricsEntity? {
+            val db = readableDatabase
+            val cursor = db.rawQuery("SELECT * FROM lyrics WHERE videoId = ? LIMIT 1", arrayOf(videoId))
+            cursor.use {
+                if (it.moveToFirst()) {
+                    return LyricsEntity(
+                        videoId = it.getString(it.getColumnIndexOrThrow("videoId")),
+                        source = it.getString(it.getColumnIndexOrThrow("source")),
+                        plainLyrics = it.getString(it.getColumnIndexOrThrow("plainLyrics")),
+                        syncedLyrics = it.getString(it.getColumnIndexOrThrow("syncedLyrics")),
+                        attribution = it.getString(it.getColumnIndexOrThrow("attribution")),
+                        updatedAt = it.getLong(it.getColumnIndexOrThrow("updatedAt"))
+                    )
+                }
+            }
+            return null
+        }
+
+        override fun saveLyrics(lyrics: LyricsEntity) {
+            val db = writableDatabase
+            val values = ContentValues().apply {
+                put("videoId", lyrics.videoId)
+                put("source", lyrics.source)
+                put("plainLyrics", lyrics.plainLyrics)
+                put("syncedLyrics", lyrics.syncedLyrics)
+                put("attribution", lyrics.attribution)
+                put("updatedAt", lyrics.updatedAt)
+            }
+            db.insertWithOnConflict("lyrics", null, values, SQLiteDatabase.CONFLICT_REPLACE)
         }
     }
 
@@ -289,7 +369,22 @@ class DownloadDatabase private constructor(context: Context) :
                 thumbUrl TEXT,
                 sourceUrl TEXT,
                 type TEXT,
-                addedAt INTEGER
+                addedAt INTEGER,
+                durationSec INTEGER DEFAULT 0,
+                sortOrder INTEGER DEFAULT 0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS lyrics (
+                videoId TEXT PRIMARY KEY,
+                source TEXT,
+                plainLyrics TEXT,
+                syncedLyrics TEXT,
+                attribution TEXT,
+                updatedAt INTEGER
             )
             """.trimIndent()
         )
@@ -298,6 +393,26 @@ class DownloadDatabase private constructor(context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             onCreate(db)
+        }
+        if (oldVersion < 3) {
+            try {
+                db.execSQL("ALTER TABLE playlist_items ADD COLUMN durationSec INTEGER DEFAULT 0")
+            } catch (_: Exception) {}
+            try {
+                db.execSQL("ALTER TABLE playlist_items ADD COLUMN sortOrder INTEGER DEFAULT 0")
+            } catch (_: Exception) {}
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS lyrics (
+                    videoId TEXT PRIMARY KEY,
+                    source TEXT,
+                    plainLyrics TEXT,
+                    syncedLyrics TEXT,
+                    attribution TEXT,
+                    updatedAt INTEGER
+                )
+                """.trimIndent()
+            )
         }
     }
 

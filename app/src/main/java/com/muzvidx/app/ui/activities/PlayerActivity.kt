@@ -37,9 +37,13 @@ import com.muzvidx.app.extractor.YouTubeService
 import com.muzvidx.app.model.ResultType
 import com.muzvidx.app.model.SearchResult
 import com.muzvidx.app.player.AudioEqualizerManager
+import com.muzvidx.app.lyrics.LrcLine
+import com.muzvidx.app.lyrics.LyricsRepository
+import com.muzvidx.app.lyrics.LyricsResult
 import com.muzvidx.app.player.PlaybackManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -51,10 +55,17 @@ class PlayerActivity : AppCompatActivity() {
     private var autoHideRunnable: Runnable? = null
     private var isControlsVisible = true
     private var isEqualizerVisible = false
+    private var isLyricsVisible = false
     private var isVisualizerActive = true
     private var visualizerStyleIndex = 0
     private var isLandscape = false
     private val scope = CoroutineScope(Dispatchers.Main)
+
+    private var currentLyrics: LyricsResult? = null
+    private var currentLyricsTrackId: String? = null
+    private var lyricsJob: Job? = null
+    private var activeLrcIndex = -1
+    private var lrcAdapter: LyricsLinesAdapter? = null
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -180,6 +191,15 @@ class PlayerActivity : AppCompatActivity() {
             showAddToPlaylistDialog()
         }
 
+        // Mostrar u ocultar letra de la canción
+        binding.btnLyrics.setOnClickListener {
+            toggleLyricsView()
+        }
+        binding.btnManualLyrics.setOnClickListener {
+            showManualLyricsDialog()
+        }
+        binding.rvLyrics.layoutManager = androidx.recyclerview.widget.LinearLayoutManager(this)
+
         // Toggle Ecualizador
         binding.btnEqualizer.setOnClickListener {
             toggleEqualizerView()
@@ -229,6 +249,14 @@ class PlayerActivity : AppCompatActivity() {
             runOnUiThread {
                 updateUiForCurrentTrack()
                 checkFavoriteStatus()
+                if (track?.id != currentLyricsTrackId) {
+                    currentLyrics = null
+                    currentLyricsTrackId = null
+                    activeLrcIndex = -1
+                    if (isLyricsVisible) {
+                        loadLyricsForCurrentTrack()
+                    }
+                }
                 if (track != null && CastManager.isCasting()) {
                     PlaybackManager.pause()
                     CastManager.castTrack(this@PlayerActivity, track, 0L)
@@ -331,8 +359,10 @@ class PlayerActivity : AppCompatActivity() {
         val darkBg = getColor(R.color.bg_dark)
         val trans = getColor(android.R.color.transparent)
 
-        // 1. Icono del botón de barras visuales
+        // 1. Icono del botón de barras visuales y letra
         binding.btnVisualizer.setColorFilter(if (isVisualizerActive) accentColor else normalColor)
+        binding.btnLyrics.setColorFilter(if (isLyricsVisible) accentColor else normalColor)
+        binding.lyricsContainer.visibility = if (isLyricsVisible && !isEqualizerVisible) View.VISIBLE else View.GONE
 
         // 2. Vincular sesión de audio al visualizador si hay ExoPlayer activo
         val sessionId = PlaybackManager.player?.audioSessionId ?: 0
@@ -827,7 +857,8 @@ class PlayerActivity : AppCompatActivity() {
                         thumbUrl = track.thumbUrl,
                         sourceUrl = track.audioUrl.ifEmpty { track.videoUrl },
                         type = track.type.name,
-                        addedAt = System.currentTimeMillis()
+                        addedAt = System.currentTimeMillis(),
+                        durationSec = track.durationSec
                     )
                 )
             }
@@ -895,6 +926,9 @@ class PlayerActivity : AppCompatActivity() {
                     binding.tvDuration.text = formatTime(dur)
                 }
                 binding.btnPlay.setImageResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play)
+                if (isLyricsVisible) {
+                    syncLyricsToPosition(pos.toLong())
+                }
 
                 handler.postDelayed(this, 350)
             }
@@ -1067,8 +1101,176 @@ class PlayerActivity : AppCompatActivity() {
         scheduleControlsAutoHide()
     }
 
+    private fun toggleLyricsView() {
+        isLyricsVisible = !isLyricsVisible
+        if (isLyricsVisible && isEqualizerVisible) {
+            isEqualizerVisible = false
+            binding.btnEqualizer.setColorFilter(getColor(R.color.text_primary))
+        }
+        updateVisualLayout()
+        if (isLyricsVisible) {
+            val track = PlaybackManager.getCurrentTrack()
+            if (track != null && (currentLyrics == null || currentLyricsTrackId != track.id)) {
+                loadLyricsForCurrentTrack()
+            } else {
+                renderLyrics(currentLyrics)
+            }
+        }
+    }
+
+    private fun loadLyricsForCurrentTrack() {
+        val track = PlaybackManager.getCurrentTrack() ?: return
+        currentLyricsTrackId = track.id
+        activeLrcIndex = -1
+        lyricsJob?.cancel()
+
+        binding.tvLyricsSource.text = "Buscando letra…"
+        binding.rvLyrics.visibility = View.GONE
+        binding.svPlainLyrics.visibility = View.VISIBLE
+        binding.tvPlainLyrics.text = "Buscando letra…"
+
+        val rawUrlOrId = track.audioUrl.ifEmpty { track.videoUrl }.ifEmpty { track.id }
+        val durationSec = if (track.durationSec > 0) track.durationSec else (PlaybackManager.getDurationMs() / 1000L)
+
+        lyricsJob = scope.launch {
+            val result = LyricsRepository.getLyrics(
+                context = this@PlayerActivity,
+                rawVideoIdOrUrl = rawUrlOrId,
+                rawTitle = track.title,
+                rawArtist = track.artist,
+                durationSec = durationSec
+            )
+            if (PlaybackManager.getCurrentTrack()?.id != track.id) return@launch
+            currentLyrics = result
+            renderLyrics(result)
+        }
+    }
+
+    private fun renderLyrics(result: LyricsResult?) {
+        if (result == null) {
+            binding.tvLyricsSource.text = "Sin letra disponible"
+            binding.rvLyrics.visibility = View.GONE
+            binding.svPlainLyrics.visibility = View.VISIBLE
+            binding.tvPlainLyrics.text = "Sin letra disponible para esta canción.\n\nPuedes pegar la letra manualmente con el botón \"Pegar letra\"."
+            return
+        }
+
+        val sourceLabel = when (result.source) {
+            "lrclib" -> if (result.syncedLines.isNotEmpty()) "LRCLIB · Sincronizada" else "LRCLIB"
+            "ytmusic" -> if (result.attribution.isNotBlank()) "YouTube Music · ${result.attribution}" else "YouTube Music"
+            "captions" -> "Subtítulos del video"
+            "manual" -> if (result.syncedLines.isNotEmpty()) "Manual · Sincronizada" else "Manual"
+            else -> result.source
+        }
+        binding.tvLyricsSource.text = sourceLabel
+
+        if (result.syncedLines.isNotEmpty()) {
+            binding.svPlainLyrics.visibility = View.GONE
+            binding.rvLyrics.visibility = View.VISIBLE
+            lrcAdapter = LyricsLinesAdapter(result.syncedLines)
+            binding.rvLyrics.adapter = lrcAdapter
+            syncLyricsToPosition(PlaybackManager.getCurrentPositionMs())
+        } else {
+            binding.rvLyrics.visibility = View.GONE
+            binding.svPlainLyrics.visibility = View.VISIBLE
+            binding.tvPlainLyrics.text = result.plainLyrics.ifBlank { "Sin letra disponible" }
+            binding.svPlainLyrics.scrollTo(0, 0)
+        }
+    }
+
+    private fun syncLyricsToPosition(posMs: Long) {
+        val lines = currentLyrics?.syncedLines ?: return
+        if (lines.isEmpty()) return
+        var idx = -1
+        for (i in lines.indices) {
+            if (lines[i].timeMs <= posMs) idx = i else break
+        }
+        if (idx != activeLrcIndex) {
+            activeLrcIndex = idx
+            lrcAdapter?.setActiveIndex(idx)
+            if (idx >= 0) {
+                binding.rvLyrics.smoothScrollToPosition(idx)
+            }
+        }
+    }
+
+    private fun showManualLyricsDialog() {
+        val track = PlaybackManager.getCurrentTrack() ?: return
+        val input = EditText(this).apply {
+            hint = "Pega aquí la letra (texto o formato LRC [mm:ss.xx])"
+            minLines = 6
+            maxLines = 12
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.GRAY)
+            setText(currentLyrics?.plainLyrics.orEmpty())
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Pegar letra manual")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.isEmpty()) return@setPositiveButton
+                val rawUrlOrId = track.audioUrl.ifEmpty { track.videoUrl }.ifEmpty { track.id }
+                scope.launch {
+                    val saved = LyricsRepository.saveManualLyrics(this@PlayerActivity, rawUrlOrId, raw)
+                    currentLyrics = saved
+                    currentLyricsTrackId = track.id
+                    activeLrcIndex = -1
+                    renderLyrics(saved)
+                    Toast.makeText(this@PlayerActivity, "Letra guardada en caché local", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    inner class LyricsLinesAdapter(private val lines: List<LrcLine>) :
+        androidx.recyclerview.widget.RecyclerView.Adapter<LyricsLinesAdapter.VH>() {
+
+        private var activeIdx = -1
+
+        inner class VH(val tv: TextView) : androidx.recyclerview.widget.RecyclerView.ViewHolder(tv)
+
+        fun setActiveIndex(idx: Int) {
+            val prev = activeIdx
+            activeIdx = idx
+            if (prev in lines.indices) notifyItemChanged(prev)
+            if (idx in lines.indices) notifyItemChanged(idx)
+        }
+
+        override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): VH {
+            val tv = TextView(parent.context).apply {
+                layoutParams = android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                setPadding(16, 12, 16, 12)
+            }
+            return VH(tv)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val item = lines[position]
+            val isActive = position == activeIdx
+            holder.tv.text = item.text
+            holder.tv.textSize = if (isActive) 18f else 15f
+            holder.tv.setTypeface(null, if (isActive) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            holder.tv.setTextColor(
+                if (isActive) getColor(R.color.accent) else getColor(R.color.text_secondary)
+            )
+            holder.tv.setOnClickListener {
+                PlaybackManager.seekTo(item.timeMs)
+            }
+        }
+
+        override fun getItemCount(): Int = lines.size
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        lyricsJob?.cancel()
         uiRunnable?.let { handler.removeCallbacks(it) }
         autoHideRunnable?.let { handler.removeCallbacks(it) }
         binding.visualizerView.releaseVisualizer()

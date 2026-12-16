@@ -1363,4 +1363,282 @@ class YouTubeService {
 
     private fun jsonEscape(s: String): String =
         s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+
+    /**
+     * Obtiene una radio/mix oficial de YouTube Music (RDAMVM<videoId>) mezclando canciones
+     * del artista semilla con artistas similares reales, evitando canciones repetidas seguidas.
+     */
+    suspend fun getArtistMixRadio(
+        seedVideoId: String,
+        targetArtist: String,
+        maxItems: Int = 25
+    ): List<SearchResult> = withContext(Dispatchers.IO) {
+        val vid = cleanVideoId(seedVideoId)
+        if (vid.isEmpty()) return@withContext emptyList()
+
+        val payload = """
+            {
+                "videoId": "${jsonEscape(vid)}",
+                "playlistId": "RDAMVM${jsonEscape(vid)}",
+                "isAudioOnly": true,
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20240101.01.00",
+                        "hl": "es",
+                        "gl": "US"
+                    }
+                }
+            }
+        """.trimIndent()
+
+        val json = post("https://music.youtube.com/youtubei/v1/next", payload, USER_AGENT_WEB)
+            ?: return@withContext emptyList()
+
+        val rawItems = mutableListOf<SearchResult>()
+        val seenIds = mutableSetOf<String>()
+        try {
+            val tabs = json.getAsJsonObject("contents")
+                ?.getAsJsonObject("singleColumnMusicWatchNextResultsRenderer")
+                ?.getAsJsonObject("tabbedRenderer")
+                ?.getAsJsonObject("watchNextTabbedResultsRenderer")
+                ?.getAsJsonArray("tabs") ?: return@withContext emptyList()
+
+            val firstTab = tabs.get(0)?.asJsonObject?.getAsJsonObject("tabRenderer")
+            val contents = firstTab?.getAsJsonObject("content")
+                ?.getAsJsonObject("musicQueueRenderer")
+                ?.getAsJsonObject("content")
+                ?.getAsJsonObject("playlistPanelRenderer")
+                ?.getAsJsonArray("contents") ?: return@withContext emptyList()
+
+            for (el in contents) {
+                val r = el.asJsonObject.getAsJsonObject("playlistPanelVideoRenderer") ?: continue
+                val id = r.get("videoId")?.asString ?: continue
+                if (!seenIds.add(id)) continue
+
+                val title = runsToText(r.getAsJsonObject("title")?.getAsJsonArray("runs")).trim()
+                if (title.isEmpty()) continue
+
+                val bylineRuns = r.getAsJsonObject("longBylineText")?.getAsJsonArray("runs")
+                    ?: r.getAsJsonObject("shortBylineText")?.getAsJsonArray("runs")
+                val artist = bylineRuns?.firstOrNull()?.asJsonObject?.get("text")?.asString?.trim()
+                    ?: targetArtist.ifBlank { "Artista" }
+                val durText = runsToText(r.getAsJsonObject("lengthText")?.getAsJsonArray("runs"))
+                val durationSec = parseDuration(durText)
+                val thumb = extractThumb(
+                    r.getAsJsonObject("thumbnail")?.getAsJsonArray("thumbnails"),
+                    id
+                )
+
+                rawItems.add(
+                    SearchResult(
+                        id = "yt_$id",
+                        title = title,
+                        artist = artist,
+                        source = Source.YOUTUBE,
+                        type = ResultType.TRACK,
+                        durationSec = durationSec,
+                        thumbUrl = thumb,
+                        audioUrl = "https://www.youtube.com/watch?v=$id",
+                        videoUrl = "https://www.youtube.com/watch?v=$id",
+                        isOfficial = true
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error parsing artist mix radio: ${e.message}")
+        }
+
+        if (rawItems.isEmpty()) return@withContext emptyList()
+
+        // Intercalar canciones del artista objetivo y artistas similares sin repetir artista seguido
+        val normTarget = normalizeForMatch(targetArtist)
+        val sameArtist = rawItems.filter {
+            normTarget.isNotEmpty() && normalizeForMatch(it.artist).contains(normTarget)
+        }.toMutableList()
+        val others = rawItems.filterNot {
+            normTarget.isNotEmpty() && normalizeForMatch(it.artist).contains(normTarget)
+        }.toMutableList()
+
+        val mixed = mutableListOf<SearchResult>()
+        var lastArtistNorm = ""
+        var takeTargetTurn = true
+
+        while (mixed.size < maxItems && (sameArtist.isNotEmpty() || others.isNotEmpty())) {
+            val pick: SearchResult? = if (takeTargetTurn && sameArtist.isNotEmpty()) {
+                sameArtist.removeAt(0)
+            } else if (others.isNotEmpty()) {
+                val diffIdx = others.indexOfFirst { normalizeForMatch(it.artist) != lastArtistNorm }
+                others.removeAt(if (diffIdx >= 0) diffIdx else 0)
+            } else if (sameArtist.isNotEmpty()) {
+                sameArtist.removeAt(0)
+            } else {
+                null
+            }
+            if (pick != null) {
+                mixed.add(pick)
+                lastArtistNorm = normalizeForMatch(pick.artist)
+            }
+            takeTargetTurn = !takeTargetTurn
+        }
+        mixed
+    }
+
+    /**
+     * Obtiene letra oficial en texto plano desde YouTube Music (next -> tab Letra -> browse).
+     * Retorna Pair(texto, atribucion) o null.
+     */
+    suspend fun getYouTubeMusicLyrics(videoId: String): Pair<String, String>? = withContext(Dispatchers.IO) {
+        val vid = cleanVideoId(videoId)
+        if (vid.isEmpty()) return@withContext null
+
+        val nextPayload = """
+            {
+                "videoId": "${jsonEscape(vid)}",
+                "isAudioOnly": true,
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20240101.01.00",
+                        "hl": "es",
+                        "gl": "US"
+                    }
+                }
+            }
+        """.trimIndent()
+
+        val nextJson = post("https://music.youtube.com/youtubei/v1/next", nextPayload, USER_AGENT_WEB)
+            ?: return@withContext null
+
+        var lyricsBrowseId: String? = null
+        try {
+            val tabs = nextJson.getAsJsonObject("contents")
+                ?.getAsJsonObject("singleColumnMusicWatchNextResultsRenderer")
+                ?.getAsJsonObject("tabbedRenderer")
+                ?.getAsJsonObject("watchNextTabbedResultsRenderer")
+                ?.getAsJsonArray("tabs") ?: return@withContext null
+
+            for (t in tabs) {
+                val tr = t.asJsonObject.getAsJsonObject("tabRenderer") ?: continue
+                val bid = tr.getAsJsonObject("endpoint")
+                    ?.getAsJsonObject("browseEndpoint")
+                    ?.get("browseId")?.asString
+                if (bid != null && bid.startsWith("MPLYt")) {
+                    lyricsBrowseId = bid
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error finding YTM lyrics browseId: ${e.message}")
+        }
+
+        val browseId = lyricsBrowseId ?: return@withContext null
+        val browsePayload = """
+            {
+                "browseId": "${jsonEscape(browseId)}",
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20240101.01.00",
+                        "hl": "es",
+                        "gl": "US"
+                    }
+                }
+            }
+        """.trimIndent()
+
+        val browseJson = post("https://music.youtube.com/youtubei/v1/browse", browsePayload, USER_AGENT_WEB)
+            ?: return@withContext null
+
+        try {
+            val shelf = browseJson.getAsJsonObject("contents")
+                ?.getAsJsonObject("sectionListRenderer")
+                ?.getAsJsonArray("contents")
+                ?.firstOrNull()?.asJsonObject
+                ?.getAsJsonObject("musicDescriptionShelfRenderer") ?: return@withContext null
+
+            val text = runsToText(shelf.getAsJsonObject("description")?.getAsJsonArray("runs")).trim()
+            val attr = runsToText(shelf.getAsJsonObject("footer")?.getAsJsonArray("runs")).trim()
+            if (text.isNotEmpty()) Pair(text, attr) else null
+        } catch (e: Exception) {
+            Log.w(TAG, "Error parsing YTM lyrics browse: ${e.message}")
+            null
+        }
+    }
+
+    /**
+     * Obtiene letra desde captionTracks del player de YouTube (prefiere manuales sobre ASR).
+     */
+    suspend fun getCaptionLyrics(videoId: String): String? = withContext(Dispatchers.IO) {
+        val vid = cleanVideoId(videoId)
+        if (vid.isEmpty()) return@withContext null
+
+        val playerPayload = """
+            {
+                "videoId": "${jsonEscape(vid)}",
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "21.03.36",
+                        "androidSdkVersion": 36,
+                        "hl": "es",
+                        "gl": "US"
+                    }
+                }
+            }
+        """.trimIndent()
+
+        val playerJson = post(PLAYER_URL, playerPayload, USER_AGENT_ANDROID)
+            ?: return@withContext null
+
+        try {
+            val tracks = playerJson.getAsJsonObject("captions")
+                ?.getAsJsonObject("playerCaptionsTracklistRenderer")
+                ?.getAsJsonArray("captionTracks") ?: return@withContext null
+            if (tracks.size() == 0) return@withContext null
+
+            var chosenUrl: String? = null
+            // Preferir subtítulos manuales (sin kind == "asr")
+            for (el in tracks) {
+                val obj = el.asJsonObject
+                val kind = obj.get("kind")?.asString ?: ""
+                val url = obj.get("baseUrl")?.asString ?: continue
+                if (kind != "asr") {
+                    chosenUrl = url
+                    break
+                }
+                if (chosenUrl == null) chosenUrl = url
+            }
+
+            val captionUrl = chosenUrl ?: return@withContext null
+            val json3Url = if (captionUrl.contains("fmt=")) captionUrl else "$captionUrl&fmt=json3"
+
+            val conn = (URL(json3Url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 6000
+                readTimeout = 8000
+                setRequestProperty("User-Agent", USER_AGENT_ANDROID)
+            }
+            if (conn.responseCode != 200) return@withContext null
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = Gson().fromJson(body, JsonObject::class.java) ?: return@withContext null
+            val events = json.getAsJsonArray("events") ?: return@withContext null
+
+            val lines = mutableListOf<String>()
+            for (ev in events) {
+                val segs = ev.asJsonObject.getAsJsonArray("segs") ?: continue
+                val line = buildString {
+                    for (s in segs) {
+                        append(s.asJsonObject.get("utf8")?.asString ?: "")
+                    }
+                }.replace("\n", " ").replace(Regex("\\s+"), " ").trim()
+                if (line.isNotEmpty() && !line.startsWith("[") && line != lines.lastOrNull()) {
+                    lines.add(line)
+                }
+            }
+            if (lines.size >= 3) lines.joinToString("\n") else null
+        } catch (e: Exception) {
+            Log.w(TAG, "Error fetching captions for $vid: ${e.message}")
+            null
+        }
+    }
 }

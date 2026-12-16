@@ -8,6 +8,10 @@
         android:title="@string/tab_downloads"
         android:icon="@drawable/ic_download" />
     <item
+        android:id="@+id/nav_playlists"
+        android:title="Playlists"
+        android:icon="@drawable/ic_playlist_add" />
+    <item
         android:id="@+id/nav_converter"
         android:title="@string/tab_converter"
         android:icon="@drawable/ic_convert" />

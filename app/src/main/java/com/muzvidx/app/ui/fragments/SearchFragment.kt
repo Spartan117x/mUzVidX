@@ -21,6 +21,7 @@ import com.muzvidx.app.downloader.DownloadQueueManager
 import com.muzvidx.app.extractor.YouTubeService
 import com.muzvidx.app.model.SearchMode
 import com.muzvidx.app.model.SearchResult
+import com.muzvidx.app.ui.PlaylistHelper
 import com.muzvidx.app.ui.activities.MainActivity
 import com.muzvidx.app.ui.adapters.SearchResultsAdapter
 import kotlinx.coroutines.Dispatchers
@@ -59,8 +60,15 @@ class SearchFragment : Fragment() {
                 MainActivity.openPlayer(requireContext(), currentResults, pos)
             },
             onDownloadAudio = { result -> downloadAudio(result) },
-            onDownloadVideo = { result -> downloadVideo(result) }
+            onDownloadVideo = { result -> downloadVideo(result) },
+            onAddToPlaylist = { item ->
+                context?.let { ctx -> PlaylistHelper.showAddToPlaylistDialog(ctx, item) }
+            }
         )
+
+        binding.btnArtistMix.setOnClickListener {
+            generateArtistMixPlaylist()
+        }
 
         binding.rvResults.layoutManager = LinearLayoutManager(requireContext())
         binding.rvResults.adapter = adapter
@@ -240,6 +248,86 @@ class SearchFragment : Fragment() {
         }
     }
 
+    private fun generateArtistMixPlaylist() {
+        val ctx = context ?: return
+        val seed = currentResults.firstOrNull() ?: return
+        val artistQuery = lastQuery.ifBlank { seed.artist }.trim()
+        val playlistTitle = "Mix: $artistQuery"
+
+        binding.btnArtistMix.isEnabled = false
+        binding.btnArtistMix.text = "Generando mix de $artistQuery…"
+
+        lifecycleScope.launch {
+            try {
+                val mix = withContext(Dispatchers.IO) {
+                    ytService.getArtistMixRadio(seed.id, artistQuery, maxItems = 25)
+                }
+                if (mix.isEmpty()) {
+                    Toast.makeText(ctx, "No se pudo generar mix para \"$artistQuery\"", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                val options = arrayOf(
+                    "Guardar \"$playlistTitle\" (${mix.size} canciones) y reproducir",
+                    "Solo guardar como Playlist (${mix.size} canciones)",
+                    "Reproducir ahora sin guardar"
+                )
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(ctx)
+                    .setTitle(playlistTitle)
+                    .setItems(options) { _, which ->
+                        when (which) {
+                            0 -> saveMixAndMaybePlay(ctx, playlistTitle, mix, playNow = true)
+                            1 -> saveMixAndMaybePlay(ctx, playlistTitle, mix, playNow = false)
+                            2 -> MainActivity.openPlayer(ctx, mix, 0)
+                        }
+                    }
+                    .setNegativeButton("Cancelar", null)
+                    .show()
+            } catch (e: Exception) {
+                Toast.makeText(ctx, "Error generando mix: ${e.message}", Toast.LENGTH_SHORT).show()
+            } finally {
+                _binding?.let {
+                    it.btnArtistMix.isEnabled = true
+                    it.btnArtistMix.text = "Playlist Mix: $artistQuery + Similares"
+                }
+            }
+        }
+    }
+
+    private fun saveMixAndMaybePlay(
+        ctx: Context,
+        name: String,
+        tracks: List<SearchResult>,
+        playNow: Boolean
+    ) {
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                val dao = com.muzvidx.app.db.DownloadDatabase.getInstance(ctx).downloadDao()
+                val plId = dao.createPlaylist(name)
+                tracks.forEachIndexed { idx, track ->
+                    dao.addTrackToPlaylist(
+                        com.muzvidx.app.db.PlaylistItemEntity(
+                            id = java.util.UUID.randomUUID().toString(),
+                            playlistId = plId,
+                            trackId = track.id,
+                            title = track.title,
+                            artist = track.artist,
+                            thumbUrl = track.thumbUrl,
+                            sourceUrl = track.audioUrl.ifEmpty { track.videoUrl },
+                            type = if (track.type == com.muzvidx.app.model.ResultType.VIDEO) "VIDEO" else "TRACK",
+                            addedAt = System.currentTimeMillis() + idx,
+                            durationSec = track.durationSec,
+                            sortOrder = idx + 1
+                        )
+                    )
+                }
+            }
+            Toast.makeText(ctx, "Playlist \"$name\" guardada (${tracks.size} canciones)", Toast.LENGTH_SHORT).show()
+            if (playNow) {
+                MainActivity.openPlayer(ctx, tracks, 0)
+            }
+        }
+    }
+
     private fun doSearch(query: String) {
         val b = _binding ?: return
         if (isSearching) return
@@ -265,9 +353,13 @@ class SearchFragment : Fragment() {
 
                 _binding?.let { bindingRef ->
                     if (page.results.isEmpty()) {
+                        bindingRef.btnArtistMix.visibility = View.GONE
                         bindingRef.tvStatus.text = "No se encontraron resultados"
                         bindingRef.tvStatus.visibility = View.VISIBLE
                     } else {
+                        val artistLabel = lastQuery.ifBlank { page.results.first().artist }
+                        bindingRef.btnArtistMix.text = "Playlist Mix: $artistLabel + Similares"
+                        bindingRef.btnArtistMix.visibility = View.VISIBLE
                         bindingRef.tvStatus.visibility = View.GONE
                         // En Smart TV: enfocar automáticamente la primera tarjeta de resultados
                         bindingRef.rvResults.post {

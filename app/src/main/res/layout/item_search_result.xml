@@ -90,12 +90,27 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- Botones de Acción Rápida (Audio / Video) -->
+        <!-- Botones de Acción Rápida (Playlist / Audio / Video) -->
         <LinearLayout
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical">
+
+            <!-- Botón Agregar a Playlist -->
+            <ImageButton
+                android:id="@+id/btnAddToPlaylist"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/selector_btn_circle_accent"
+                android:src="@drawable/ic_playlist_add"
+                android:tint="@color/accent"
+                android:contentDescription="Agregar a Playlist"
+                android:clickable="true"
+                android:focusable="true"
+                android:padding="7dp"
+                android:nextFocusRight="@+id/btnDownloadAudio" />
 
             <!-- Botón Descargar Audio -->
             <ImageButton

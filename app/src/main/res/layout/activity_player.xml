@@ -103,6 +103,75 @@
 
         </LinearLayout>
 
+        <!-- Panel de Letra de Canción (No tapa controles, sincronizada o texto plano) -->
+        <LinearLayout
+            android:id="@+id/lyricsContainer"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_marginTop="112dp"
+            android:layout_marginBottom="180dp"
+            android:orientation="vertical"
+            android:background="#E6070B14"
+            android:paddingHorizontal="16dp"
+            android:paddingVertical="10dp"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:paddingBottom="8dp">
+
+                <TextView
+                    android:id="@+id/tvLyricsSource"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Buscando letra…"
+                    android:textColor="@color/accent"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnManualLyrics"
+                    style="@style/Widget.MaterialComponents.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="34dp"
+                    android:text="Pegar letra"
+                    android:textAllCaps="false"
+                    android:textSize="12sp"
+                    android:textColor="@color/text_secondary"
+                    android:insetTop="0dp"
+                    android:insetBottom="0dp" />
+            </LinearLayout>
+
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/rvLyrics"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1"
+                android:visibility="gone" />
+
+            <ScrollView
+                android:id="@+id/svPlainLyrics"
+                android:layout_width="match_parent"
+                android:layout_height="0dp"
+                android:layout_weight="1">
+
+                <TextView
+                    android:id="@+id/tvPlainLyrics"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="Buscando letra…"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp"
+                    android:lineSpacingMultiplier="1.35"
+                    android:gravity="center_horizontal"
+                    android:paddingVertical="16dp" />
+            </ScrollView>
+        </LinearLayout>
+
         <!-- Panel de Ecualizador Completo (Reemplaza carátula en audio, overlay en video) -->
         <ScrollView
             android:id="@+id/equalizerContainer"
@@ -409,6 +478,16 @@
             android:src="@drawable/ic_playlist_add"
             android:tint="@color/text_primary"
             android:contentDescription="Añadir a playlist" />
+
+        <ImageButton
+            android:id="@+id/btnLyrics"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="14dp"
+            android:background="?selectableItemBackgroundBorderless"
+            android:src="@drawable/ic_lyrics"
+            android:tint="@color/text_secondary"
+            android:contentDescription="Mostrar u ocultar letra" />
 
         <View
             android:layout_width="0dp"

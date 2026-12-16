@@ -17,9 +17,15 @@ interface DownloadDao {
 
     // Playlists
     fun createPlaylist(name: String): String
+    fun renamePlaylist(playlistId: String, newName: String)
     fun getAllPlaylists(): List<PlaylistEntity>
     fun deletePlaylist(playlistId: String)
     fun addTrackToPlaylist(item: PlaylistItemEntity)
     fun getTracksForPlaylist(playlistId: String): List<PlaylistItemEntity>
     fun removeTrackFromPlaylist(itemId: String)
+    fun movePlaylistItem(playlistId: String, itemId: String, moveUp: Boolean): Boolean
+
+    // Letras
+    fun getLyrics(videoId: String): LyricsEntity?
+    fun saveLyrics(lyrics: LyricsEntity)
 }
